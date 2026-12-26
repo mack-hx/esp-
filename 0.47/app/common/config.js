@@ -1,6 +1,6 @@
 /**
  * @file config.js
- * @brief OneNet 连接配置 (产品ID / 设备名 / 设备级 AccessKey)
+ * @brief OneNet 连接配置 (产品 ID / 设备名 / 产品及设备密钥)
  * @date 2026-10-10
  *
  * 数据全部存 uni.storage (H5 走 localStorage, 小程序走 wx.storage).
@@ -20,13 +20,12 @@ const STORAGE_KEY = 'ebr_config_v3'
  * @brief 默认配置: 设备三元组留空, 由用户在"连接"页填写
  * @note  仓库是公开的, 不能把 AccessKey 写进源码。
  *        用户在连接页填一次后会存进 storage, 之后自动带上。
- *        accessKey 用**设备级** AccessKey (跟 ESP32 端同一把) 即可:
- *        开放接口 (query-device-property / set-device-desired-property /
- *        call-service) 都通。产品级 key 会返回 10403 无效鉴权。
+ *        产品密钥仅用于手机 HTTP 签名，车端 MQTT 使用各自的设备密钥。
  */
 const DEFAULT_CONFIG = {
   // === OneNet 设备三元组 (用户自行填写) ===
   productId: '',
+  productAccessKey: '',
   deviceName: '',
   deviceAccessKey: '',
 
@@ -53,7 +52,7 @@ export function initConfig() {
       _config = Object.assign({}, DEFAULT_CONFIG)
     }
   } catch (e) {
-    console.warn('[config] 读取 storage 失败, 用默认值:', e)
+    console.warn('[config] 读取 storage 失败, 用默认值')
     _config = Object.assign({}, DEFAULT_CONFIG)
   }
   return _config
@@ -65,7 +64,7 @@ export function getConfig() {
 }
 
 /**
- * @brief 本地是否已经配过 OneNet (产品ID/设备名/AccessKey 都填了)
+ * @brief 本地是否已经配过 OneNet (产品 ID、设备名和 HTTP 签名密钥已填写)
  * @return {boolean} 配全了返回 true
  * @note  用来决定 App 启动后要不要自动做一次连通性检查
  */
@@ -84,17 +83,18 @@ export function getDevice(which = 'main') {
 
 export function hasConfig() {
   const c = getConfig()
-  return !!(c.productId && c.deviceName && c.deviceAccessKey)
+  return !!(c.productId && c.deviceName && (c.productAccessKey || c.deviceAccessKey))
 }
 
 export function saveConfig(patch) {
   if (!_config) initConfig()
-  Object.assign(_config, patch)
+  const next = Object.assign({}, _config, patch)
   try {
-    uni.setStorageSync(STORAGE_KEY, _config)
-    console.log('[config] 已保存:', _config)
+    uni.setStorageSync(STORAGE_KEY, next)
+    _config = next
   } catch (e) {
-    console.error('[config] 写 storage 失败:', e)
+    console.error('[config] 写 storage 失败')
+    return null
   }
   return _config
 }

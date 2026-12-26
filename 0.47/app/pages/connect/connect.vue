@@ -23,7 +23,7 @@
           {{ linking === d.deviceId ? '连接中' : '连接' }}
         </button>
       </view>
-      <text class="form-hint">手机需打开蓝牙和定位权限。连上后移动、急停、起立和 Pitch 曲线走蓝牙, 其它功能仍走 OneNet。</text>
+      <text class="form-hint">手机需打开蓝牙和定位权限。连接后控制和配平走蓝牙，部分状态仍从 OneNET 读取。</text>
     </view>
 
     <!-- OneNet 产品 / 设备 -->
@@ -41,6 +41,13 @@
       </view>
 
       <view class="form-item">
+        <text class="form-label">产品 AccessKey（手机 API）</text>
+        <input v-model="form.productAccessKey" class="form-input" :password="true"
+          placeholder="产品详情 → 产品 AccessKey" placeholder-class="form-placeholder" />
+        <text class="form-hint">保存在本机，用于云端查询与控制，不下发给小车。留空使用设备级鉴权。</text>
+      </view>
+
+      <view class="form-item">
         <text class="form-label">设备名</text>
         <input
           v-model="form.deviceName"
@@ -51,7 +58,7 @@
       </view>
 
       <view class="form-item">
-        <text class="form-label">AccessKey</text>
+        <text class="form-label">主车设备 AccessKey</text>
         <view class="secret-row">
           <input
             v-model="form.deviceAccessKey"
@@ -64,7 +71,7 @@
           <text class="mini-btn" @click="pasteSecret('main')">粘贴</text>
           <text class="mini-btn" @click="copySecret('main')">复制</text>
         </view>
-        <text class="form-hint">设备级 AccessKey 即可 (跟 ESP32 端用同一把, 平台会同时校验产品+设备权限)</text>
+        <text class="form-hint">与主车 MQTT 配置一致，勿填产品密钥。</text>
       </view>
 
       <view class="form-item">
@@ -97,14 +104,13 @@
     <!-- 操作按钮 -->
     <view class="action-row">
       <button
-        v-if="state !== 'ready'"
         class="btn btn-primary"
         :loading="connecting"
         @click="onConnect"
       >验证配置</button>
 
       <button
-        v-else
+        v-if="state === 'ready'"
         class="btn btn-danger"
         @click="onDisconnect"
       >断开连接</button>
@@ -229,8 +235,10 @@ export default {
      */
     async onSendToBLE(which) {
       const cfg = this.form
-      if (!cfg.productId || !cfg.deviceName) {
-        uni.showToast({ title: 'OneNet 配置不完整', icon: 'none' })
+      const dev = (which === 'sub' ? cfg.subDeviceName : cfg.deviceName).trim()
+      const ak = (which === 'sub' ? cfg.subDeviceAccessKey : cfg.deviceAccessKey).trim()
+      if (!cfg.productId.trim() || !dev || !ak || ak === cfg.productAccessKey.trim() || ak === getConfig().productAccessKey) {
+        uni.showToast({ title: '请填写对应车的设备名和设备密钥', icon: 'none' })
         return
       }
       
@@ -238,8 +246,7 @@ export default {
       // 这里通过 WiFi 扫描接口从网页返回，简单起见发送 MQTT 配置
       const mqttCfg = JSON.stringify({
         pid: cfg.productId.trim(),
-        dev: cfg.deviceName.trim(),
-        ak: cfg.deviceAccessKey.trim()
+        dev, ak
       })
       const cmd = 'CFGM:' + mqttCfg
       
@@ -284,13 +291,23 @@ export default {
     },
     async onConnect() {
       // 1. 保存配置 (粘贴带进来的前后空格一律裁掉, 否则平台报 invalid authorization)
-      saveConfig({
+      const productAccessKey = (this.form.productAccessKey || '').trim()
+      if (productAccessKey && [this.form.deviceAccessKey, this.form.subDeviceAccessKey].some(k => (k || '').trim() === productAccessKey)) {
+        uni.showToast({ title: '产品和设备密钥不能相同', icon: 'none' })
+        return
+      }
+      const saved = saveConfig({
+        productAccessKey,
         productId: (this.form.productId || '').trim(),
         deviceName: (this.form.deviceName || '').trim(),
         deviceAccessKey: (this.form.deviceAccessKey || '').trim(),
         subDeviceName: (this.form.subDeviceName || '').trim(),
         subDeviceAccessKey: (this.form.subDeviceAccessKey || '').trim()
       })
+      if (!saved) {
+        uni.showToast({ title: '保存配置失败', icon: 'none' })
+        return
+      }
       this.form = Object.assign({}, getConfig())
 
       // 2. 真的去平台拉一次设备属性, 能拉到才算配置正确

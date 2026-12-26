@@ -4,7 +4,7 @@
  * @date 2026-10-21
  *
  * 鉴权算法 (OneNet 平台 2018-10-31 协议):
- *   res = products/{productId}/devices/{deviceName}
+ *   res = products/{productId} 或 products/{productId}/devices/{deviceName}
  *   et  = 过期时间 (Unix 秒)
  *   sign = base64( hmac_sha1( base64decode(accessKey), "{et}\n{method}\n{res}\n{version}" ) )
  *   token = version=2018-10-31&res=<urlencoded>&et=<et>&method=sha1&sign=<urlencoded>
@@ -26,11 +26,10 @@
  *        → 调用物模型服务 (急停/起立/配平/读参数/写参数/保存参数)
  *        body: {product_id, device_name, identifier, params}
  *
- * @note  AccessKey 必须是**产品级** key: 设备级 key 调上面这些接口一律
- *        authPermissionDeny (设备级 key 只能给设备自己用)。
+ * @note  手机优先使用产品级鉴权，未填写时兼容设备级配置。
  */
 
-import { getDevice } from './config.js'
+import { getConfig, getDevice } from './config.js'
 
 /** OneNet Studio 开放接口根地址 */
 const API_BASE = 'https://iot-api.heclouds.com'
@@ -93,22 +92,22 @@ export function getServerSkewMs() {
  */
 export function computeToken(which = 'main') {
   const cfg = getDevice(which)
-  if (!cfg.deviceName || !cfg.deviceAccessKey) {
+  const productKey = (getConfig().productAccessKey || '').trim()
+  const accessKey = productKey || cfg.deviceAccessKey
+  if (!cfg.productId || !cfg.deviceName || !accessKey) {
     throw new Error(which === 'sub' ? '副车设备名/AccessKey 未配置' : '主车设备名/AccessKey 未配置')
   }
   const version = '2018-10-31'
   const method = 'sha1'
-  const res = `products/${cfg.productId}/devices/${cfg.deviceName}`
-  /* et 用固定的长效时间戳 (2030-12-30)。
-   * OneNet MQTT broker 只认长效 token, 用"当前时间 + 24h"会被 broker
-   * 拒掉 (Bad username or password), 所以 App 和设备端保持一致。 */
-  const et = 1924833600
+  const product = `products/${cfg.productId}`
+  const res = productKey ? product : `${product}/devices/${cfg.deviceName}`
+  const et = Math.floor(Date.now() / 1000) + 3600
 
   // 签名原文: 按 et / method / res / version 顺序, \n 分隔
   const strForSig = `${et}\n${method}\n${res}\n${version}`
 
   // AccessKey 参与计算前先 base64 解码
-  const keyBin = base64Decode(cfg.deviceAccessKey)
+  const keyBin = base64Decode(accessKey)
   const sigBin = hmacSha1(keyBin, strForSig)
   const sign = base64Encode(sigBin)
 
