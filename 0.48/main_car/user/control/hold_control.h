@@ -5,7 +5,7 @@
 
 typedef struct {
     float bias, quiet, heading;
-    float half_period, vibration;
+    float half_period, vibration, vibration_hold;
     int pose, polarity, reversals;
 } hold_state_t;
 
@@ -71,7 +71,11 @@ static inline float hold_damping(hold_state_t *s, float gyro, float pitch, float
         s->polarity = sign;
         s->half_period = 0.f;
     }
-    float active = s->reversals == 3 ? 1.f : 0.f;
+    /* 连续振荡短暂漏检时保持 120 ms，大倾角立即退出。 */
+    if (fabsf(pitch) >= 5.f) s->vibration_hold = s->vibration = 0.f;
+    else if (s->reversals == 3) s->vibration_hold = .12f;
+    else s->vibration_hold = fmaxf(0.f,s->vibration_hold-dt);
+    float active = s->vibration_hold > 0.f ? 1.f : 0.f;
     s->vibration += (active-s->vibration)*dt/((active ? .06f : .16f)+dt);
     float upright = fminf(1.f,fmaxf(0.f,(5.f-fabsf(pitch))*.5f));
     return 1.f-.28f*s->vibration*upright;

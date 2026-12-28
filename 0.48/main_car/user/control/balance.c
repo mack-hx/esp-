@@ -670,7 +670,9 @@ static void balance_control_step(float dt)
     w = w * w * (3.0f - 2.0f * w);
     float spd_pitch = 0.0f;
     if (w > 0.0f) {
-        spd_pitch = speed_pid_update(dt, s_speed_fwd, s_tgt_avg) - s_hold.bias;
+        /* 匀速附近减弱速度反馈，超速时恢复全量。 */
+        float gain = .8f + .2f*fminf(1.f, fmaxf(0.f, (fabsf(s_speed_fwd-s_tgt_avg)-30.f)/25.f));
+        spd_pitch = gain * speed_pid_update(dt, s_speed_fwd, s_tgt_avg) - s_hold.bias;
     } else {
         speed_pid_reset();
     }
@@ -697,7 +699,8 @@ static void balance_control_step(float dt)
     if (target_pitch >  pitch_cap) target_pitch =  pitch_cap;
     if (target_pitch < -pitch_cap) target_pitch = -pitch_cap;
 
-    s_data.target_pitch = terrain_pitch_limit(target_pitch, s_terrain, s_speed_error_weight, w);
+    s_data.target_pitch = terrain_brake_limit(target_pitch, s_terrain, s_speed_error_weight, w,
+        s_speed_fwd, s_tgt_avg, s_diff_fwd, s_tgt_diff, s_roll_fresh ? servo_get_roll_angle() : 6.f);
 
     bool straight = s_state == BAL_STATE_BALANCING && s_roll_fresh &&
                     fabsf(s_tgt_diff) < .01f &&

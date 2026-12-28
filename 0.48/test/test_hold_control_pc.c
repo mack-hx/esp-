@@ -1,4 +1,5 @@
 #include "hold_control.h"
+#include "terrain.h"
 #include "gravity_rates.h"
 #include <assert.h>
 #include <stdio.h>
@@ -35,6 +36,14 @@ int main(void)
         float gain=1.f;
         for(int i=0;i<80;i++) gain=hold_damping(&s,(i/5)%2?70:-70,0,.01f);
         assert(gain>=.72f && gain<.74f);
+        for(int i=0;i<12;i++) assert(hold_damping(&s,0,0,.01f)<.74f);
+        assert(terrain_brake_limit(side*6,0,1,0,side*120,0,0,0,0)==side*4);
+        assert(terrain_brake_limit(side*6,0,1,1,side*120,-side*30,0,0,0)==side*4);
+        assert(terrain_brake_limit(side*6,0,1,1,side*120,side*120,0,0,0)==side);
+        assert(terrain_brake_limit(side*6,0,1,0,-side*120,0,0,0,0)==side);
+        assert(terrain_brake_limit(side*6,0,1,0,side*120,0,side*30,0,0)==side);
+        assert(terrain_brake_limit(side*6,0,1,0,side*120,0,0,side*8,0)==side);
+        assert(terrain_brake_limit(side*6,1,1,0,side*120,0,0,0,side*7)==side);
         assert(hold_damping(&s,70,6,.01f)==1.f);
         for(int i=0;i<100;i++) gain=hold_damping(&s,0,0,.01f);
         assert(gain>.999f);

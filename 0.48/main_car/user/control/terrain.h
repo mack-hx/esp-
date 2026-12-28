@@ -52,4 +52,18 @@ static inline float terrain_pitch_limit(float pitch, float terrain, float error,
     cap += error*(1.f-cap);
     return fminf(cap, fmaxf(-cap,pitch));
 }
+
+/* 平地直行双轮同步超速时，保留反向倾角余量。转弯、侧倾或轮差大时仍用原限幅。 */
+static inline float terrain_brake_limit(float pitch, float terrain, float error, float walk,
+                                        float speed, float target, float diff, float turn, float roll)
+{
+    float limited = terrain_pitch_limit(pitch, terrain, error, walk);
+    if (pitch * speed <= 0.f || turn != 0.f) return limited;
+    float excess = fabsf(speed) - fmaxf(0.f, copysignf(1.f,speed)*target);
+    float sync = fminf(1.f, fmaxf(0.f, (24.f-fabsf(diff))/14.f));
+    float level = fminf(1.f, fmaxf(0.f, (6.f-fabsf(roll))/3.f));
+    float k = fminf(1.f, fmaxf(0.f, (excess-25.f)/40.f));
+    float cap = 1.f + 3.f*k*sync*level;
+    return copysignf(fmaxf(fabsf(limited), fminf(cap, fabsf(pitch))), pitch);
+}
 #endif
