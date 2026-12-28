@@ -91,6 +91,7 @@ static float s_trim_comp = 0.0f;
 static float s_terrain;
 static float s_speed_error_weight;
 static float s_last_command, s_handoff_left;
+static float s_speed_lag;
 static uint8_t s_left_pwm, s_right_pwm;
 
 /* 位置环的轮速阻尼项 (%), 直接叠加在平衡环输出上 (不随蹲姿缩放) */
@@ -238,6 +239,7 @@ static void balance_reset_pid(void)
     s_tgt_diff = 0.0f;
     s_speed_error_weight = 0.f;
     s_last_command = s_handoff_left = 0.f;
+    s_speed_lag = s_speed_fwd;
     s_hold = (hold_state_t){0};
     s_yaw_lpf_primed = false;
 }
@@ -562,8 +564,8 @@ static void balance_move_targets(bal_move_t dir, int8_t level,
     float diff = 0.0f;
 
     switch (dir) {
-        case BAL_MOVE_FWD:   avg  =  terrain_cruise(rpm,level); break;
-        case BAL_MOVE_BACK:  avg  = -terrain_cruise(rpm,level); break;
+        case BAL_MOVE_FWD:   avg  =  rpm; break;
+        case BAL_MOVE_BACK:  avg  = -rpm; break;
         case BAL_MOVE_LEFT:  diff =  2.0f * rpm; break;
         case BAL_MOVE_RIGHT: diff = -2.0f * rpm; break;
         default: break;
@@ -675,6 +677,7 @@ static void balance_control_step(float dt)
     if (w > 1.0f) w = 1.0f;
 
     w = w * w * (3.0f - 2.0f * w);
+    s_speed_lag += dt/(.08f+dt) * (s_speed_fwd-s_speed_lag);
     float spd_pitch = 0.0f;
     if (w > 0.0f) {
         /* 匀速附近减弱速度反馈，超速时恢复全量。 */
@@ -706,6 +709,9 @@ static void balance_control_step(float dt)
     if (target_pitch >  pitch_cap) target_pitch =  pitch_cap;
     if (target_pitch < -pitch_cap) target_pitch = -pitch_cap;
 
+    if (s_roll_fresh && s_tgt_diff == 0.f)
+        target_pitch = terrain_approach(target_pitch, s_speed_fwd, s_speed_lag,
+                                        s_tgt_avg, s_diff_fwd, servo_get_roll_angle());
     target_pitch = terrain_handoff(s_data.target_pitch, target_pitch, dt, s_handoff_left,
                                    s_data.pitch, s_data.gyro, s_speed_fwd);
     s_handoff_left = fmaxf(0.f, s_handoff_left-dt);

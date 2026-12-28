@@ -70,10 +70,20 @@ static inline float terrain_brake_limit(float pitch, float terrain, float error,
     return copysignf(fmaxf(fabsf(limited), fminf(cap, fabsf(pitch))), pitch);
 }
 
-/* 直行四档上限为 24、36、48、60 rpm，保留更小的用户设定。 */
-static inline float terrain_cruise(float rpm, int level)
+/* 高速接近目标时按轮速上升趋势收回加速倾角，单位为度和 rpm。 */
+static inline float terrain_approach(float pitch, float speed, float lag,
+                                     float target, float diff, float roll)
 {
-    return fminf(rpm, 12.f + .6f*level);
+    if (pitch*target >= 0.f || speed*target <= 0.f) return pitch;
+    float dir = copysignf(1.f, target);
+    float rising = (speed-lag)*dir;
+    if (rising <= 2.f) return pitch;
+    float fast = fminf(1.f, fmaxf(0.f, (fabsf(target)-48.f)/24.f));
+    float near = fminf(1.f, fmaxf(0.f, (fabsf(speed)-fabsf(target)+28.f)/20.f));
+    float sync = fminf(1.f, fmaxf(0.f, (24.f-fabsf(diff))/14.f));
+    float level = fminf(1.f, fmaxf(0.f, (6.f-fabsf(roll))/3.f));
+    float lead = fminf(.75f, .05f*(rising-2.f))*fast*near*sync*level;
+    return pitch + dir*fminf(lead, fabsf(pitch));
 }
 
 /* 仅在指令交接窗口限制外环设定点变化，内环和最终安全限幅保持实时。 */

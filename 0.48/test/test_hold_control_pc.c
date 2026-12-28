@@ -7,8 +7,19 @@ int main(void)
 {
     for(int side=-1;side<=1;side+=2){
         hold_state_t s={0};
-        assert(terrain_cruise(72,60)==48 && terrain_cruise(18,20)==18);
-        assert(terrain_cruise(96,80)==60 && terrain_cruise(48,40)==36);
+        for(int rpm=72;rpm<=96;rpm+=24){
+            float v=side*rpm, lean=-side*2.f;
+            assert(terrain_approach(lean,v,v, v,0,0)==lean);
+            assert(terrain_approach(lean,v,v-side*20,v,0,0)==-side*1.25f);
+            assert(terrain_approach(lean,v,v+side*20,v,0,0)==lean);
+            assert(terrain_approach(lean,v,v-side*20,v,24,0)==lean);
+            assert(terrain_approach(lean,v,v-side*20,v,0,6)==lean);
+            assert(terrain_approach(lean,v,v-side*20,0,0,0)==lean);
+            assert(terrain_approach(lean,-v,-v-side*20,v,0,0)==lean);
+            assert(terrain_approach(-lean,v,v-side*20,v,0,0)==-lean);
+            assert(terrain_approach(-.2f*side,v,v-side*20,v,0,0)==0);
+            assert(terrain_approach(lean,v,v-side*20,48*side,0,0)==lean);
+        }
         float step=terrain_handoff(side*2.27f,-side*.95f,.01f,.18f,3,1,-22);
         assert(fabsf(step-side*1.92f)<.001f);
         assert(terrain_handoff(0,4,.01f,.18f,6,0,0)==4);
