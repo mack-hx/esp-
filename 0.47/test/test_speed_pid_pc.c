@@ -230,6 +230,15 @@ int main(void)
     test_integral_decay_in_deadband();
     test_integral_still_works_outside_deadband();
     test_output_clamp();
+    for (int sign = -1; sign <= 1; sign += 2) {
+        speed_pid_init();
+        float ref = sign * 24.f;
+        for (int i=0; i<100; ++i) speed_pid_update(.01f, sign * 15.f, ref);
+        float hold = speed_pid_update(.01f, ref, ref);
+        for (int i=0; i<500; ++i) speed_pid_update(.01f, ref, ref);
+        CHECK(sign*hold < 0 && fabsf(speed_pid_update(.01f, ref, ref)-hold)<1e-5f,
+              "匀速保留负载补偿 %d",sign);
+    }
 
     printf("\n==== %d/%d 通过, %d 失败 ====\n",
            g_pass + g_fail, g_pass + g_fail, g_fail);

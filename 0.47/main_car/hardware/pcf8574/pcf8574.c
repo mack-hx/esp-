@@ -137,6 +137,31 @@ static esp_err_t pcf8574_i2c_init(void)
 }
 
 /**
+ * @brief 扫描 I2C 总线上的所有地址 (仅在探测失败时调用, 用于定位接线或地址问题)
+ * @note  逐个地址发 START+地址+STOP, 有 ACK 即认为设备在线
+ */
+static void pcf8574_i2c_scan(void)
+{
+    int found = 0;
+    for (uint8_t addr = 0x08; addr < 0x78; addr++) {
+        i2c_cmd_handle_t cmd = i2c_cmd_link_create();
+        i2c_master_start(cmd);
+        i2c_master_write_byte(cmd, (addr << 1) | I2C_MASTER_WRITE, true);
+        i2c_master_stop(cmd);
+        esp_err_t err = i2c_master_cmd_begin(PCF8574_I2C_NUM, cmd, 50 / portTICK_PERIOD_MS);
+        i2c_cmd_link_delete(cmd);
+        if (err == ESP_OK) {
+            ESP_LOGW(TAG, "I2C 扫描: 发现设备 0x%02X", addr);
+            found++;
+        }
+    }
+    if (found == 0) {
+        ESP_LOGE(TAG, "I2C 扫描: 总线上没有任何设备 (查 VCC/GND/SCL=%d/SDA=%d 接线)",
+                 PCF8574_SCL_GPIO, PCF8574_SDA_GPIO);
+    }
+}
+
+/**
  * @brief 初始化 PCF8574
  */
 esp_err_t pcf8574_init(void)
@@ -149,6 +174,7 @@ esp_err_t pcf8574_init(void)
     ret = pcf8574_read_byte(&dummy);
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "PCF8574 设备未响应 (地址 0x%02X)", PCF8574_I2C_ADDR);
+        pcf8574_i2c_scan();
         return ret;
     }
 

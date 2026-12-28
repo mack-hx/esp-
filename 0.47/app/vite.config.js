@@ -11,6 +11,7 @@ import uni from '@dcloudio/vite-plugin-uni'
 export default defineConfig({
   plugins: [uni()],
   server: {
+    host: '0.0.0.0',
     port: 8080,
     proxy: {
       // 代理 /onenet-api/* 到本地 OneNet 代理服务

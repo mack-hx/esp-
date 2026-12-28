@@ -69,16 +69,23 @@ float lqr_pos_lean(float err_cm, float v_cmps)
 
 /* 位置积分项当前值 (°) */
 static float s_pos_i = 0.0f;
+static bool s_pos_i_enabled = true;
 
 void lqr_pos_integral_reset(void)
 {
     s_pos_i = 0.0f;
 }
 
+void lqr_pos_integral_set_enable(bool enable)
+{
+    s_pos_i_enabled = enable;
+}
+
 float lqr_pos_integral(float dt, float err_cm, float v_cmps)
 {
     float ea = fabsf(err_cm);
-    int accumulate = ea > LQR_ERR_DEADBAND && ea < LQR_POS_I_BAND &&
+    int accumulate = s_pos_i_enabled &&
+                     ea > LQR_ERR_DEADBAND && ea < LQR_POS_I_BAND &&
                      fabsf(v_cmps) < LQR_POS_I_VEL && (s_pos_i * err_cm) >= 0.0f;
 
     if (accumulate) {

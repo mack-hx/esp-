@@ -5,16 +5,22 @@
   "description": "ESP32-S3R8N8 平衡轮腿机械狗 配套 App (走 OneNet HTTP API)",
   "main": "main.js",
   "scripts": {
-    "dev:h5": "uni",
-    "build:h5": "uni build"
+    "dev:h5": "UNI_INPUT_DIR=. uni",
+    "build:h5": "UNI_INPUT_DIR=. uni build"
+  },
+  "dependencies": {
+    "@dcloudio/uni-app": "3.0.0-4030620241128001",
+    "@dcloudio/uni-components": "3.0.0-4030620241128001",
+    "vue": "^3.4.21",
+    "vue-i18n": "^9.1.9"
   },
   "devDependencies": {
     "@dcloudio/types": "^3.4.8",
-    "@dcloudio/uni-automator": "^3.0.0-4030620241128001",
-    "@dcloudio/uni-cli-shared": "^3.0.0-4030620241128001",
-    "@dcloudio/uni-h5": "^3.0.0-4030620241128001",
-    "@dcloudio/uni-stacktracey": "^3.0.0-4030620241128001",
-    "@dcloudio/vite-plugin-uni": "3.0.0-alpha-5020520260821001",
+    "@dcloudio/uni-automator": "3.0.0-4030620241128001",
+    "@dcloudio/uni-cli-shared": "3.0.0-4030620241128001",
+    "@dcloudio/uni-h5": "3.0.0-4030620241128001",
+    "@dcloudio/uni-stacktracey": "3.0.0-4030620241128001",
+    "@dcloudio/vite-plugin-uni": "3.0.0-4030620241128001",
     "vite": "^5.2.8"
   }
 }

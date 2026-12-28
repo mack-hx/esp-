@@ -727,7 +727,7 @@ static void publish_task(void *arg)
                 /* --- 1. 角度帧 (step 0.1): roll / yaw ---
                  * pitch 不在这里发: 它走高速通道 (publish_fast_task, 50ms 一帧),
                  * 跟其它属性分开, 这样 pitch 的刷新率不受这一帧的限制。 */
-                double roll  = 0.0;                       /* 两轮平衡机器人无横滚角 */
+                double roll  = d.roll;
                 double yaw   = 0.0;                       /* 无航向传感器 */
                 int n = build_property_post_f(body, sizeof(body), ts, 2, 1,
                     "roll",  roll,
@@ -980,20 +980,20 @@ static void handle_led_control(const char *json)
  */
 static void handle_servo_control(const char *json)
 {
-    int servo1_angle = -1;
-    if (json_find_value_int(json, "servo1_angle", &servo1_angle)) {
-        if (servo1_angle >= 0) {
-            servo_set_angle(SERVO_1, (uint8_t)servo1_angle);
-            ESP_LOGI(TAG, "舵机控制: servo1_angle=%d", servo1_angle);
-        }
-    }
-
-    int servo2_angle = -1;
-    if (json_find_value_int(json, "servo2_angle", &servo2_angle)) {
-        if (servo2_angle >= 0) {
-            servo_set_angle(SERVO_2, (uint8_t)servo2_angle);
-            ESP_LOGI(TAG, "舵机控制: servo2_angle=%d", servo2_angle);
-        }
+    int left = -1, right = -1;
+    bool has_left = json_find_value_int(json, "servo1_angle", &left) && left >= 0;
+    bool has_right = json_find_value_int(json, "servo2_angle", &right) && right >= 0;
+    /* App 站姿为双 40°；承载伸腿直接下发终点。 */
+    if (has_left && has_right && left == 40 && right == 40) {
+        servo_set_both(40);
+    } else if (has_left && has_right) {
+        /* 兼容旧 App 的双 100° 蹲姿指令。 */
+        if (left == 100 && right == 100) left = right = 90;
+        servo_move_pair(left, right);
+    } else if (has_left) {
+        servo_set_angle(SERVO_1, left > SERVO_LIMIT_MAX ? SERVO_LIMIT_MAX : (uint8_t)left);
+    } else if (has_right) {
+        servo_set_angle(SERVO_2, right > SERVO_LIMIT_MAX ? SERVO_LIMIT_MAX : (uint8_t)right);
     }
 }
 

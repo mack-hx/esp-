@@ -44,6 +44,10 @@ typedef struct {
     float tdiff;      /* 斜坡后的目标轮速差 左−右 (rpm) */
     float diff;       /* 实测轮速差 左−右 (rpm) */
     int8_t st;        /* 状态机状态 (bal_state_t) */
+    uint8_t leg_left_cmd;   /* 左腿当前下发逻辑角，度 */
+    uint8_t leg_right_cmd;  /* 右腿当前下发逻辑角，度 */
+    float pitch_raw;    /* 配平和归零前的融合俯仰 (°) */
+    float trim_comp;    /* 实际应用的腿姿配平量 (°) */
 } trace_sample_t;
 
 /**

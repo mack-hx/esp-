@@ -40,7 +40,10 @@ run "speed_pid" sh -c "gcc -std=c99 -Wall -Wextra -DPARAM_OFFLINE_TEST \
 
 run "lqr" sh -c "gcc -std=c99 -Wall -Wextra -DPARAM_OFFLINE_TEST \
     test/test_lqr_pc.c main_car/user/pid/lqr.c main_car/user/pid/pid.c \
-    -o /tmp/lqr_test -I test -I main_car/user/pid -I main_car/user/param -lm && /tmp/lqr_test"
+    -o /tmp/lqr_test -I test -I main_car/user/pid -I main_car/user/param -I main_car/user/control -lm && /tmp/lqr_test"
+
+run "balance_math" sh -c "gcc -std=c99 -Wall -Wextra test/test_balance_math_pc.c \
+    -o /tmp/balance_math_test -I main_car/user/control -lm && /tmp/balance_math_test"
 
 # --- 参数表一致性: 车端 param.c vs App paramDef.js ---
 printf '\n===== 参数表一致性 (车端 vs App) =====\n'

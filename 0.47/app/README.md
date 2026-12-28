@@ -55,14 +55,35 @@ ESP32-S3R8N8 平衡轮腿机械狗 **配套 App**（uni-app 项目，H5 为主�
 ### H5
 
 ```bash
-cd 0.2/app
+cd 0.47/app
 npm install
-npm run dev:h5          # 浏览器访问 http://localhost:8080
+npm run dev:h5          # http://127.0.0.1:8080 ；已监听 0.0.0.0，手机同一 Wi-Fi 用电脑局域网 IP:8080
+npm run build:h5        # 产物 dist/build/h5/
 ```
+
+H5 仅供界面/OneNET 路径预览：浏览器没有 BLE，扫描/蓝牙连接只在 App 端可用。
+开发依赖统一锁定 `3.0.0-4030620241128001`，脚本内 `UNI_INPUT_DIR=.` 适配 HBuilderX 根目录工程布局。
+
+### 手机真机调试
+
+```bash
+cd 0.47/app
+scripts/phone-debug.sh status            # 手机、App 进程、前台页面、息屏状态
+scripts/phone-debug.sh logs              # 已装 release App 的 logcat（过滤图形噪声）→ 07_AI生成文件/ESP32平衡车/
+scripts/phone-debug.sh relaunch          # 用 LAUNCHER intent 重启已装 App
+scripts/phone-debug.sh run "$SERIAL" 180   # HBuilderX CLI 真机运行 debug 基座，采集 JS 日志
+scripts/phone-debug.sh logcat "$SERIAL" 30 # HBuilderX CLI logcat app-android，采集基座运行时日志
+scripts/phone-debug.sh h5 --dev          # 等价 npm run dev:h5
+```
+
+手机浏览器预览 H5 可用 `adb reverse tcp:8080 tcp:8080` 后访问 `http://127.0.0.1:8080`（21:44 vivo 浏览器实测可渲染；手机与电脑不同网段时走 Wi-Fi IP 不通）。
+真机 BLE 连接期间车端会忽略 OneNET 下行，BLE 测试前后需告知 r1/r5 并主动断开。详见 `../docs/app_debug_handoff.md`。
+BLE 测试步骤、日志标记与收尾清单见 `docs/ble_debug_runbook.md`；H5 六路由无头渲染冒烟报告见 `07_AI生成文件/ESP32平衡车/r3_h5_route_smoke.md`。
+`run` 已实测可经 HBuilderX 标准调试基座（`io.dcloud.HBuilder`）实时输出带行号的 JS 日志；release APK 的 logcat 看不到 JS 日志。注意基座与正式版 `uni.app.UNI2A7CBA0` 的本地存储相互独立：基座首次运行显示「配置错误」是它自己保存的旧 AccessKey 被平台拒绝，需在基座连接页重新填入当前有效配置；正式版不受影响（切回后仍「已就绪」）。
 
 ### 多端发行
 
-**HBuilderX** → 文件 → 导入 → 从本地目录导入 `0.2/app` → 发行菜单选目标平台。
+**HBuilderX** → 文件 → 导入 → 从本地目录导入 `0.47/app` → 发行菜单选目标平台。
 
 ## 当前状态 (2026-10-21)
 

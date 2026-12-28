@@ -6,15 +6,18 @@
  *   1) 倾角项/角速度项 —— u = KP*倾角误差 + KD*角速度, 过零且线性
  *   2) 位置项符号与饱和 —— 目标在前方 → 前倾; 向前运动 → 刹车; 不超过 ±LQR_LEAN_MAX
  *   3) 闭环仿真 —— 把 lqr.c 接到 40°/70°/100° 三个腿角的辨识模型上
- *      (含 15~20 ms 执行延迟、10 ms 采样保持、±60% 输出限幅),
+ *      (含 15~20 ms 执行延迟、10 ms 采样保持、±95% 输出限幅),
  *      3° 倾斜与 6 cm 偏移都要回到零点; 输入增益 ±30%、延迟 ±5 ms 仍然稳定;
  *      开环必须发散 (说明模型和符号是对的, 测试不是空转)
+ *      平衡增益按固件 balance_posture_gain_at() 随腿角调度:
+ *      40° 满增益, 70° KP×0.775/KD×0.75, 100° KP×0.55/KD×0.50
+ *      (100° 用满增益在 1.3× 增益 / +5 ms 延迟下会停在 ±0.6° 极限环, 见文末对照打印)
  *
  * 编译运行:
- *   cd 0.42
+ *   cd 0.47
  *   gcc -std=c99 -Wall -Wextra -DPARAM_OFFLINE_TEST \
- *       test/test_lqr_pc.c user/pid/lqr.c user/pid/pid.c \
- *       -o /tmp/lqr_test -I test -I user/pid -I user/param -lm
+ *       test/test_lqr_pc.c main_car/user/pid/lqr.c main_car/user/pid/pid.c \
+ *       -o /tmp/lqr_test -I test -I main_car/user/pid -I main_car/user/param -lm
  *   /tmp/lqr_test
  */
 
@@ -26,6 +29,7 @@
 #include "lqr.h"
 #include "pid.h"
 #include "param.h"
+#include "balance_math.h"
 
 static int g_pass = 0;
 static int g_fail = 0;
@@ -65,12 +69,13 @@ typedef struct {
     const char *name;
     float avv, avp, avo, aov, aop, aoo, bv, bo;
     int delay_ms;
+    float leg_deg;      /* 该模型对应的腿角, 决定蹲姿增益调度 */
 } model_t;
 
 static const model_t k_models[3] = {
-    {"40deg",  -14.715f, -11.253f, 2.529f, -14.262f, 105.570f, -33.707f, -0.937f, -65.782f, 20},
-    {"70deg",  -16.439f, -10.511f, 2.540f, -95.468f, 139.374f, -16.808f, -0.661f, -61.395f, 15},
-    {"100deg", -15.207f, -12.848f, 2.117f, -93.570f, 158.050f, -20.873f, -0.321f, -79.737f, 15},
+    {"40deg",  -14.715f, -11.253f, 2.529f, -14.262f, 105.570f, -33.707f, -0.937f, -65.782f, 20, 40.0f},
+    {"70deg",  -16.439f, -10.511f, 2.540f, -95.468f, 139.374f, -16.808f, -0.661f, -61.395f, 15, 70.0f},
+    {"100deg", -15.207f, -12.848f, 2.117f, -93.570f, 158.050f, -20.873f, -0.321f, -79.737f, 15, 100.0f},
 };
 
 /* 模型状态的位置/速度单位是辨识时里程计的旧刻度; 真实厘米 = 模型单位 × POS_SCALE。
@@ -87,7 +92,7 @@ static const model_t k_models[3] = {
  * @param b_scale  输入增益缩放 (bv, bo 同乘)
  * @param delay_ms 执行延迟 (ms)
  * @param x0       初值 [位置, 速度, 倾角, 角速度]
- * @param closed   1 = 闭环 (lqr.c), 0 = 开环 (u=0)
+ * @param closed   1 = 闭环 (lqr.c, 固件姿态增益调度), 2 = 闭环但平衡增益固定 1.0 (对照)
  * @param seconds  仿真时长
  * @param out_peak_u 输出峰值 |u| (%), 可为 NULL
  * @param out_x    结束时的状态 [位置, 速度, 倾角, 角速度]
@@ -110,7 +115,11 @@ static bool simulate(const model_t *m, float b_scale, int delay_ms, const float 
             if (closed) {
                 /* 锚点 = 0, 站立不走: 目标倾角 = -位置环等效倾角 (前倾为正的位置环, 倾角前倾为负) */
                 float lean = lqr_pos_lean(-(float)x[0] * POS_SCALE, (float)x[1] * POS_SCALE);
-                u_cmd = lqr_balance_out((float)x[2] + lean, (float)x[3], 1.0f, 1.0f);
+                float kp_s = (closed == 2) ? 1.0f
+                            : balance_posture_gain_at(m->leg_deg, BAL_GAIN_CROUCH_KP);
+                float kd_s = (closed == 2) ? 1.0f
+                            : balance_posture_gain_at(m->leg_deg, BAL_GAIN_CROUCH_KD);
+                u_cmd = lqr_balance_out((float)x[2] + lean, (float)x[3], kp_s, kd_s);
                 if (u_cmd >  95.0f) u_cmd =  95.0f;
                 if (u_cmd < -95.0f) u_cmd = -95.0f;
             }
@@ -314,6 +323,38 @@ static void test_pos_integral(void)
     lqr_pos_integral_reset();
 }
 
+/* 位置积分使能开关: 关闭后不累积、已有积分按原衰减规则回零, 比例回位不受影响 */
+static void test_pos_integral_gate(void)
+{
+    printf("\n=== 位置积分使能开关 ===\n");
+    const float dt = 0.01f;
+    lqr_pos_integral_set_enable(true);
+    lqr_pos_integral_reset();
+    float before = 0.0f;
+    for (int i = 0; i < 100; i++) before = lqr_pos_integral(dt, 1.3f, 0.0f);
+    float lean_on = lqr_pos_lean(5.0f, 0.0f);
+
+    lqr_pos_integral_set_enable(false);
+    float gated = before;
+    for (int i = 0; i < 100; i++) gated = lqr_pos_integral(dt, 1.3f, 0.0f);
+    CHECK(before > 0.5f && near(gated, before * expf(-1.0f / LQR_POS_I_RELEASE), 0.02f),
+          "关闭后 1 s: 不累积, 按 %.1f s 衰减 (%.3f° → %.3f°)",
+          (double)LQR_POS_I_RELEASE, (double)before, (double)gated);
+
+    lqr_pos_integral_reset();
+    for (int i = 0; i < 1500; i++) gated = lqr_pos_integral(dt, 1.3f, 0.0f);
+    CHECK(near(gated, 0.0f, 1e-4f), "关闭 + 清零后持续偏差 15 s → 恒 0");
+    CHECK(near(lqr_pos_lean(5.0f, 0.0f), lean_on, 1e-6f), "比例回位 lqr_pos_lean 不受开关影响");
+
+    lqr_pos_integral_set_enable(true);
+    for (int i = 0; i < 100; i++) lqr_pos_integral(dt, 1.3f, 0.0f);
+    float again = lqr_pos_integral(dt, 1.3f, 0.0f);
+    CHECK(again > 0.5f, "重新使能 → 恢复累积 (%.3f°)", (double)again);
+
+    lqr_pos_integral_reset();
+    lqr_pos_integral_set_enable(true);
+}
+
 /* ========== 3) 闭环仿真 ========== */
 static void test_closed_loop(void)
 {
@@ -364,6 +405,24 @@ static void test_robustness(void)
         }
         CHECK(stable == total, "%s 扰动 %d/%d 稳定", m->name, stable, total);
     }
+
+    /* 对照 (不计入通过数): 100° 若仍用满增益 (旧测试口径), 同样四项扰动的结果 */
+    {
+        const model_t *m = &k_models[2];
+        float xf[4];
+        printf("  [对照] 100deg 满增益 (未调度): ");
+        for (int a = 0; a < 2; a++) {
+            bool ok = simulate(m, scale[a], m->delay_ms, tilt, 2, 6.0f, NULL, xf);
+            printf("gain×%.1f→%s(pitch %.2f°, pos %.2f cm)  ", (double)scale[a],
+                   ok ? "收敛" : "发散", (double)xf[2], (double)xf[0]);
+        }
+        for (int a = 0; a < 2; a++) {
+            bool ok = simulate(m, 1.0f, m->delay_ms + ddelay[a], tilt, 2, 6.0f, NULL, xf);
+            printf("delay%+dms→%s(pitch %.2f°, pos %.2f cm)  ", ddelay[a],
+                   ok ? "收敛" : "发散", (double)xf[2], (double)xf[0]);
+        }
+        printf("\n");
+    }
 }
 
 int main(void)
@@ -373,6 +432,7 @@ int main(void)
     test_pos_lean();
     test_return_profile();
     test_pos_integral();
+    test_pos_integral_gate();
     test_closed_loop();
     test_robustness();
     printf("\n========== %d 通过, %d 失败 ==========\n", g_pass, g_fail);

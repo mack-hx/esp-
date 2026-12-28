@@ -7,6 +7,8 @@
 #ifndef LQR_H
 #define LQR_H
 
+#include <stdbool.h>
+
 /* 增益 K (u = K·x, x 的位置/速度为"当前位置 − 锚点") */
 #define LQR_KX  (-5.0f)    /* %/cm        位置偏差 */
 #define LQR_KV  (-2.25f)   /* %/(cm/s)    平移速度 */
@@ -91,6 +93,13 @@ float lqr_pos_integral(float dt, float err_cm, float v_cmps);
 
 /** @brief 清零位置积分项 */
 void lqr_pos_integral_reset(void);
+
+/**
+ * @brief 位置积分使能开关 (默认 true, 与既有行为一致)
+ * @param enable false: 不累积, 已有积分按原衰减规则回零
+ * @note  只影响 lqr_pos_integral(); 比例回位 lqr_pos_lean() 不受影响
+ */
+void lqr_pos_integral_set_enable(bool enable);
 
 /**
  * @brief 倾角项与角速度项

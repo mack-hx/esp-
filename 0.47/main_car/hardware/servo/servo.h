@@ -35,21 +35,30 @@
 /* ========== 舵机参数 ==========
  * 安装方向: GPIO14 = 正向, GPIO13 = 反向 (调 80° 实际转 100°)。
  * 物理映射: SERVO_1 → 180 - 逻辑; SERVO_2 不映射 (反向舵机自身反向, 净结果相同)。
- */
-#define SERVO_MIN_PULSE_US  1000    // 最小脉宽 (0°)   1ms
-#define SERVO_MAX_PULSE_US  2000    // 最大脉宽 (180°) 2ms
+ *
+ * 本车安装零位按 1500 µs = 逻辑映射后的 90° 标定。
+ * 如将机构按舵机全行程重新标定，可选择 500–2500 µs / 270°。 */
+#ifdef SERVO_USE_FULL_270_RANGE
+#define SERVO_PULSE_MIN_US  500
+#define SERVO_PULSE_MAX_US  2500
+#define SERVO_TRAVEL_DEG    270
+#else
+#define SERVO_PULSE_MIN_US  1000
+#define SERVO_PULSE_MAX_US  2000
+#define SERVO_TRAVEL_DEG    180
+#endif
 
 #define SERVO_MAX_ANGLE     180
 
 /* ========== 限位 / 默认 ==========
  * 限位: 所有角度设置按此范围 clamp (UI 显示同范围)
  * 默认: 上电 / 初始化 / servo_set_both() 都用这个值
- * 行程: 伸腿 = SERVO_LIMIT_MIN(30), 蜷腿 = SERVO_LIMIT_MAX(120, 对应 2ms 脉宽物理极限) */
+ * 行程: 伸腿 = SERVO_LIMIT_MIN(30), 蜷腿 = SERVO_LIMIT_MAX(120) */
 #define SERVO_LIMIT_MIN     30
 #define SERVO_LIMIT_MAX     120
-#define SERVO_DEFAULT_ANGLE 100
+#define SERVO_DEFAULT_ANGLE 90
 
-/* 后台同步任务周期 (ms): 周期性把当前角度写到两路舵机硬件 */
+/* 后台轨迹与横滚偏置更新周期 (ms) */
 #define SERVO_KEEP_ALIVE_MS 20
 
 /* ========== 舵机 ID 定义 ========== */
@@ -82,16 +91,25 @@ esp_err_t servo_set_angle(servo_id_t id, uint8_t angle);
  */
 esp_err_t servo_set_both(uint8_t angle);
 
+/** @brief 异步移动两路舵机至指定逻辑角度 (度)，可用新目标打断。 */
+void servo_move_pair(int left, int right);
+
+/** @brief 取消舵机轨迹，保持最近下发的两路角度。 */
+void servo_hold_pose(void);
+
 /**
- * @brief 获取单路舵机当前角度
+ * @brief 获取单路舵机最近下发的逻辑角度 (不含横滚偏置)
  * @param id 舵机 ID
  * @return 当前角度
  */
 uint8_t servo_get_angle(servo_id_t id);
 
+/** @brief 返回含横滚偏置的最近成功 PWM 指令角，非关节实测角。 */
+uint8_t servo_get_pwm_angle(servo_id_t id);
+
 /**
  * @brief 获取逻辑角度变化计数 (每次目标角度真的改变 +1)
- * @note  后台保持任务重写硬件不会增加此计数, 只反映用户/上层改角度的动作
+ * @note  仅反映上层目标的变化，轨迹中间步不计入
  * @return 累计变化次数
  */
 uint32_t servo_get_change_seq(void);
@@ -104,7 +122,7 @@ uint32_t servo_get_change_seq(void);
 esp_err_t servo_apply_both(void);
 
 /**
- * @brief 启动后台"保持运行"任务 (周期性 servo_apply_both)
+ * @brief 启动后台舵机轨迹和横滚偏置更新任务
  * @note  必须在 servo_init 之后调用
  * @return ESP_OK 成功
  */

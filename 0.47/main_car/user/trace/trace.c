@@ -36,10 +36,10 @@ typedef struct {
     uint32_t magic;       /* FLOG_MAGIC, 写完整块后才有效 */
     uint32_t count;       /* 记录条数 */
     uint32_t rec_size;    /* sizeof(trace_sample_t), 读出端校验用 */
-    uint32_t reserved;
+    uint32_t version;     /* 0: 原格式，1: 含双腿指令角，2: 含俯仰配平 */
 } flog_hdr_t;
 
-_Static_assert(sizeof(trace_sample_t) == 72, "读出脚本按 72 字节解析, 改结构体要同步改脚本");
+_Static_assert(sizeof(trace_sample_t) == 80, "Flash v2 记录应为 80 字节");
 
 static trace_sample_t *s_flog = NULL;           /* PSRAM 环形缓冲, FLOG_N 条 */
 static volatile uint32_t s_flog_total = 0;      /* 累计写入条数 */
@@ -174,7 +174,7 @@ static bool flog_save(void)
         vTaskDelay(1);
     }
     if (ok) {
-        flog_hdr_t hdr = { FLOG_MAGIC, count, (uint32_t)sizeof(trace_sample_t), 0 };
+        flog_hdr_t hdr = { FLOG_MAGIC, count, (uint32_t)sizeof(trace_sample_t), 2 };
         ok = (esp_partition_write(p, 0, &hdr, sizeof(hdr)) == ESP_OK);
     }
     free(buf);

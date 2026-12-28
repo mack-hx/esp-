@@ -57,40 +57,50 @@
 <script>
 import { ctrl } from '../../utils/control.js'
 import { oneApi } from '../../common/oneapi.js'
+import { getConfig } from '../../common/config.js'
 
 export default {
   data() {
     return {
-      state: 'disconnected',
-      connText: '未连接',
-      devicePath: '---',
+      state: 'idle',
       dancing: false,
       freq: 1.0,       // 跳舞频率 (Hz)
       danceTimer: null
     }
   },
-  onLoad() {
-    this.updateState()
-    oneApi.on('state', this.updateState)
+  computed: {
+    connText() {
+      if (this.state === 'ready') return '已就绪'
+      if (this.state === 'error') return '错误'
+      return '未连接'
+    },
+    devicePath() {
+      const c = getConfig() || {}
+      return (c.productId || c.deviceName) ? '$sys/' + c.productId + '/' + c.deviceName : '---'
+    }
+  },
+  onShow() {
+    if (this._unsubState) this._unsubState()
+    this._unsubState = oneApi.onState((s) => { this.state = s })
+  },
+  onHide() {
+    this._unsubscribe()
   },
   onUnload() {
-    oneApi.off('state', this.updateState)
+    this._unsubscribe()
     this.stopDance()
   },
   methods: {
-    updateState() {
-      const s = oneApi.getState()
-      this.state = s.state
-      this.connText = s.connText
-      this.devicePath = s.devicePath || '---'
+    _unsubscribe() {
+      if (this._unsubState) { this._unsubState(); this._unsubState = null }
     },
     goConnect() {
       uni.navigateTo({ url: '/pages/connect/connect' })
     },
     
-    /** 蹲下: 舵机到 100° (标准蹲姿) */
+    /** 蹲下: 舵机到 90° (标准蹲姿) */
     onSquat() {
-      ctrl.setServo(100, 100).catch(e => {
+      ctrl.setServo(90, 90).catch(e => {
         uni.showToast({ title: '蹲下失败', icon: 'none' })
       })
     },
@@ -191,8 +201,8 @@ export default {
 }
 
 .conn-ready .dot { background: #1aad19; }
-.conn-connecting .dot { background: #ff9800; }
-.conn-disconnected .dot { background: #999; }
+.conn-error .dot { background: #d9534f; }
+.conn-idle .dot { background: #999; }
 
 .device-id {
   font-size: 26rpx;

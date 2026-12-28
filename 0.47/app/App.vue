@@ -15,7 +15,9 @@ export default {
      * ensureReady() 会真的拉一次设备属性, 通了才置为 ready。 */
     if (hasConfig()) {
       oneApi.ensureReady().then(ok => {
-        console.log('[App] 自动连通性检查:', ok ? '已就绪' : '失败')
+        // 失败时带上状态机里的原因，便于真机日志定位（error 为平台 msg 或异常消息）
+        const st = oneApi.getState()
+        console.log('[App] 自动连通性检查:', ok ? '已就绪' : ('失败 ' + (st.error || '')))
       })
     }
   },

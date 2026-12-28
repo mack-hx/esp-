@@ -55,15 +55,15 @@ float speed_pid_update(float dt, float speed, float target)
     float err = speed - target;
 
     /* 误差死区 + 软化过渡带
-     * 死区须 ≥ 编码器量化台阶 (0.15 rpm @ gear=30, 300ms 窗口) */
+     * 死区须 ≥ 编码器量化台阶 (0.45 rpm @ gear=30, 100ms 窗口) */
     float abs_err = fabsf(err);
     if (abs_err <= SPD_PID_ERR_DEADBAND) {
         err = 0.0f;
 
-        /* 死区内让积分衰减而不是冻结: 死区把 err 归零后积分会 i += 0*dt,
+        /* 匀速时保留抗坡度的积分，零速死区内衰减: 死区把 err 归零后积分会 i += 0*dt,
          * 残留积分会永久冻结在非零值。这里用指数衰减 (SPD_PID_I_DECAY_TAU)
          * 让积分平滑滑向 0, 输出连续不抖。死区外正常累积。 */
-        pid_decay_integral(&s_pid, dt, SPD_PID_I_DECAY_TAU);
+        if (fabsf(target) < SPD_PID_ERR_DEADBAND) pid_decay_integral(&s_pid, dt, SPD_PID_I_DECAY_TAU);
     } else {
         /* 死区外: 有效误差 = 误差 − 死区宽度, 过渡带内平滑起步 (输出处处连续) */
         err = pid_soft_deadband(err, SPD_PID_ERR_DEADBAND, SPD_PID_ERR_SOFT_BAND);

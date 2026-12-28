@@ -272,11 +272,11 @@ export default {
       // 微动开关状态
       switchState: { sw1: false, sw2: false },
       // 舵机 (范围 30-120° 与 ESP32 servo.h 同步: SERVO_LIMIT_MIN=30, SERVO_LIMIT_MAX=120)
-      servoAngle: 100,
+      servoAngle: 90,
       // 跳舞状态
       dancing: false,
       _danceTimer: null,
-      _dancePhase: false, // false=蹲下(100°), true=起立(40°)
+      _dancePhase: false, // false=蹲下(90°), true=起立(40°)
       /**
        * App 最近一次下发给设备的值 + 下发时刻。
        * 用途: 轮询到设备上报的值时, 只有"跟 App 下发的值不一样"才认为是
@@ -556,15 +556,15 @@ export default {
     // ========== 姿态控制 ==========
 
     /**
-     * @brief 蹲下姿态 (100°)
+     * @brief 蹲下姿态 (90°)
      */
     onPoseSquat() {
       this._stopDance()
-      this.servoAngle = 100
-      const payload = { servo1_angle: 100, servo2_angle: 100 }
+      this.servoAngle = 90
+      const payload = { servo1_angle: 90, servo2_angle: 90 }
       this._markSent(payload)
       controller.sendServo(payload)
-        .then(() => this._showTip('蹲下姿态 100°'))
+        .then(() => this._showTip('蹲下姿态 90°'))
         .catch(e => controller.reportError(e))
     },
 
@@ -628,7 +628,7 @@ export default {
      */
     _danceStep() {
       this._dancePhase = !this._dancePhase
-      const angle = this._dancePhase ? 40 : 100
+      const angle = this._dancePhase ? 40 : 90
       this.servoAngle = angle
       
       const payload = { servo1_angle: angle, servo2_angle: angle }

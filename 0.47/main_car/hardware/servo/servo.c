@@ -1,8 +1,8 @@
 /**
  * @file servo.c
- * @brief 舵机控制驱动实现 (标准 PWM 舵机, 50Hz, 1-2ms 脉宽)
+ * @brief 舵机控制驱动实现 (标准 PWM 舵机，50 Hz)
  * @note  - 双路独立目标角度 (逻辑角度), 物理安装不对称由 servo_logic_to_phys() 补偿
- *        - 后台任务每 SERVO_KEEP_ALIVE_MS ms 重新同步硬件, 跨页不失力不跳变
+ *        - 后台任务推进轨迹，仅在有效脉宽变化时更新 LEDC
  *        - Roll 补偿: 根据横滚角自动调整左右腿长度适应地形
  * @author ESP32 机械狗项目
  */
@@ -11,6 +11,9 @@
 #include "driver/ledc.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/semphr.h"
+#include <stdatomic.h>
+#include <stdlib.h>
 #include "esp_log.h"
 
 static const char *TAG = "SERVO";
@@ -24,25 +27,41 @@ static const struct {
     [SERVO_2] = { .gpio = SERVO_2_GPIO, .channel = SERVO_2_CHANNEL },
 };
 
-/* 两路舵机独立的目标角度 (用户操作的"逻辑角度", UI 显示这个值) */
-static uint8_t s_angle[SERVO_2 + 1] = {
+/* 两路最后写入 PWM 的逻辑角度，未叠加横滚偏置 */
+static _Atomic uint8_t s_angle[SERVO_2 + 1] = {
     [SERVO_1] = SERVO_DEFAULT_ANGLE,
     [SERVO_2] = SERVO_DEFAULT_ANGLE,
 };
 
+/* 最近成功提交到 LEDC 的逻辑角度，包含横滚偏置。 */
+static _Atomic uint8_t s_pwm_angle[2] = {SERVO_DEFAULT_ANGLE, SERVO_DEFAULT_ANGLE};
+
+uint8_t servo_get_pwm_angle(servo_id_t id)
+{
+    return (unsigned)id <= SERVO_2 ? s_pwm_angle[id] : 0;
+}
+
+static SemaphoreHandle_t s_motion_lock;
+static uint8_t s_from[2], s_goal[2];
+static int s_step, s_steps;
+
+/* s_motion_lock 保护已成功提交的 LEDC 占空比。 */
+static uint32_t s_applied_duty[SERVO_2 + 1];
+static bool s_duty_valid[SERVO_2 + 1];
+
 /* 舵机更新统计 (用于诊断) */
-static uint32_t s_update_count = 0;    // 总更新次数
-static uint32_t s_update_errors = 0;   // 更新失败次数
+static _Atomic uint32_t s_update_count = 0;    // 总更新次数
+static _Atomic uint32_t s_update_errors = 0;   // 更新失败次数
 
 /* 逻辑角度变化计数 (只在上层真的改了目标角度时 +1, 供状态灯判断) */
-static volatile uint32_t s_change_seq = 0;
+static _Atomic uint32_t s_change_seq = 0;
 
 /* Roll 补偿状态 */
 static float s_roll_angle = 0.0f;       // 当前 Roll 角 (°, 外部定期更新)
 static bool s_balance_mode = false;     // 是否在平衡起立状态 (外部设置)
 
 /* 横滚闭环的左右角度偏置 (°, 正 = 角度增大 = 收腿), 只影响硬件输出 */
-static int8_t s_trim[SERVO_2 + 1] = { 0 };
+static _Atomic int8_t s_trim[SERVO_2 + 1] = { 0 };
 
 void servo_set_roll_trim(int8_t left_delta, int8_t right_delta)
 {
@@ -84,6 +103,9 @@ static esp_err_t servo_write_hw(servo_id_t id, uint8_t logic_angle)
     uint8_t  phys = servo_logic_to_phys(id, (uint8_t)trimmed);
     uint32_t duty = servo_angle_to_duty(phys);
 
+    if (s_duty_valid[id] && duty == s_applied_duty[id]) return ESP_OK;
+
+    s_duty_valid[id] = false;
     s_update_count++;
 
     esp_err_t ret = ledc_set_duty(SERVO_PWM_MODE, servo_map[id].channel, duty);
@@ -104,6 +126,9 @@ static esp_err_t servo_write_hw(servo_id_t id, uint8_t logic_angle)
             return ret;
         }
     }
+    s_pwm_angle[id] = (uint8_t)trimmed;
+    s_applied_duty[id] = duty;
+    s_duty_valid[id] = true;
     return ESP_OK;
 }
 
@@ -121,14 +146,15 @@ static uint32_t servo_pulse_to_duty(uint16_t pulse_us)
 
 /**
  * @brief 将角度转换为 LEDC 占空比
+ * @note  逻辑角 0~180°, 按本车标定的 SERVO_TRAVEL_DEG 折算脉宽
  */
 uint32_t servo_angle_to_duty(uint8_t angle)
 {
     if (angle > SERVO_MAX_ANGLE) angle = SERVO_MAX_ANGLE;
-    uint16_t pulse = SERVO_MIN_PULSE_US +
-                     (uint32_t)(angle * (SERVO_MAX_PULSE_US - SERVO_MIN_PULSE_US))
-                     / SERVO_MAX_ANGLE;
-    return servo_pulse_to_duty(pulse);
+    uint32_t pulse = SERVO_PULSE_MIN_US +
+                     (uint32_t)angle * (SERVO_PULSE_MAX_US - SERVO_PULSE_MIN_US)
+                     / SERVO_TRAVEL_DEG;
+    return servo_pulse_to_duty((uint16_t)pulse);
 }
 
 /**
@@ -136,6 +162,9 @@ uint32_t servo_angle_to_duty(uint8_t angle)
  */
 esp_err_t servo_init(void)
 {
+    s_motion_lock = xSemaphoreCreateMutex();
+    if (!s_motion_lock) return ESP_ERR_NO_MEM;
+
     ledc_timer_config_t timer_cfg = {
         .duty_resolution = SERVO_PWM_RES,
         .freq_hz = SERVO_PWM_FREQ,
@@ -151,6 +180,7 @@ esp_err_t servo_init(void)
     }
 
     for (int i = 0; i <= SERVO_2; i++) {
+        s_duty_valid[i] = false;
         ledc_channel_config_t ch_cfg = {
             .channel    = servo_map[i].channel,
             .duty       = 0,
@@ -180,34 +210,86 @@ esp_err_t servo_init(void)
     return ESP_OK;
 }
 
-/**
- * @brief 设置单路舵机角度 (限位 + 立即同步到该路硬件)
- */
-esp_err_t servo_set_angle(servo_id_t id, uint8_t angle)
+static uint8_t clamp_angle(int angle)
 {
-    if (id > SERVO_2) {
-        return ESP_ERR_INVALID_ARG;
-    }
-    if (angle < SERVO_LIMIT_MIN) angle = SERVO_LIMIT_MIN;
-    if (angle > SERVO_LIMIT_MAX) angle = SERVO_LIMIT_MAX;
-    if (s_angle[id] != angle) s_change_seq++;
-    s_angle[id] = angle;
-    return servo_write_hw(id, angle);
+    if (angle < SERVO_LIMIT_MIN) return SERVO_LIMIT_MIN;
+    if (angle > SERVO_LIMIT_MAX) return SERVO_LIMIT_MAX;
+    return (uint8_t)angle;
 }
 
-/**
- * @brief 同时设置两路舵机角度 (限位 + 立即同步)
- */
+/* 调用者持有 s_motion_lock。两侧共用步数，最大行程每周期走一度。 */
+static void plan_pose(uint8_t left, uint8_t right)
+{
+    s_from[SERVO_1] = s_angle[SERVO_1];
+    s_from[SERVO_2] = s_angle[SERVO_2];
+    s_goal[SERVO_1] = left;
+    s_goal[SERVO_2] = right;
+    int dl = abs(left - s_from[SERVO_1]);
+    int dr = abs(right - s_from[SERVO_2]);
+    s_steps = dl > dr ? dl : dr;
+    s_step = 0;
+}
+
+void servo_move_pair(int left, int right)
+{
+    uint8_t l = clamp_angle(left);
+    uint8_t r = clamp_angle(right);
+    xSemaphoreTake(s_motion_lock, portMAX_DELAY);
+    bool moving = s_step < s_steps;
+    if (l != (moving ? s_goal[SERVO_1] : s_angle[SERVO_1]) ||
+        r != (moving ? s_goal[SERVO_2] : s_angle[SERVO_2])) {
+        plan_pose(l, r);
+        s_change_seq++;
+    }
+    xSemaphoreGive(s_motion_lock);
+}
+
+void servo_hold_pose(void)
+{
+    xSemaphoreTake(s_motion_lock, portMAX_DELAY);
+    s_steps = s_step = 0;
+    xSemaphoreGive(s_motion_lock);
+}
+
+/* 调用者持有 s_motion_lock。PWM 寄存器更新成功后再发布逻辑角。 */
+static esp_err_t apply_angle(servo_id_t id, uint8_t angle)
+{
+    esp_err_t ret = servo_write_hw(id, angle);
+    if (ret == ESP_OK) s_angle[id] = angle;
+    return ret;
+}
+
+esp_err_t servo_set_angle(servo_id_t id, uint8_t angle)
+{
+    if (id != SERVO_1 && id != SERVO_2) return ESP_ERR_INVALID_ARG;
+    angle = clamp_angle(angle);
+    xSemaphoreTake(s_motion_lock, portMAX_DELAY);
+    uint8_t left = s_step < s_steps ? s_goal[SERVO_1] : s_angle[SERVO_1];
+    uint8_t right = s_step < s_steps ? s_goal[SERVO_2] : s_angle[SERVO_2];
+    if (id == SERVO_1) {
+        if (angle != left) s_change_seq++;
+        left = angle;
+    } else {
+        if (angle != right) s_change_seq++;
+        right = angle;
+    }
+    esp_err_t ret = apply_angle(id, angle);
+    plan_pose(left, right);
+    xSemaphoreGive(s_motion_lock);
+    return ret;
+}
+
 esp_err_t servo_set_both(uint8_t angle)
 {
-    if (angle < SERVO_LIMIT_MIN) angle = SERVO_LIMIT_MIN;
-    if (angle > SERVO_LIMIT_MAX) angle = SERVO_LIMIT_MAX;
-    if (s_angle[SERVO_1] != angle || s_angle[SERVO_2] != angle) s_change_seq++;
-    s_angle[SERVO_1] = angle;
-    s_angle[SERVO_2] = angle;
-    esp_err_t ret = servo_write_hw(SERVO_1, angle);
-    if (ret != ESP_OK) return ret;
-    return servo_write_hw(SERVO_2, angle);
+    angle = clamp_angle(angle);
+    xSemaphoreTake(s_motion_lock, portMAX_DELAY);
+    if (s_angle[SERVO_1] != angle || s_angle[SERVO_2] != angle || s_step < s_steps)
+        s_change_seq++;
+    esp_err_t l = apply_angle(SERVO_1, angle);
+    esp_err_t r = apply_angle(SERVO_2, angle);
+    plan_pose(angle, angle);
+    xSemaphoreGive(s_motion_lock);
+    return l != ESP_OK ? l : r;
 }
 
 /**
@@ -231,11 +313,11 @@ uint32_t servo_get_change_seq(void)
  */
 esp_err_t servo_apply_both(void)
 {
-    for (int i = 0; i <= SERVO_2; i++) {
-        esp_err_t ret = servo_write_hw((servo_id_t)i, s_angle[i]);
-        if (ret != ESP_OK) return ret;
-    }
-    return ESP_OK;
+    xSemaphoreTake(s_motion_lock, portMAX_DELAY);
+    esp_err_t l = servo_write_hw(SERVO_1, s_angle[SERVO_1]);
+    esp_err_t r = servo_write_hw(SERVO_2, s_angle[SERVO_2]);
+    xSemaphoreGive(s_motion_lock);
+    return l != ESP_OK ? l : r;
 }
 
 /**
@@ -256,9 +338,27 @@ void servo_get_diagnostics(uint32_t *duty1, uint32_t *duty2,
     if (pulse2_us && duty2) *pulse2_us = (uint32_t)((uint64_t)(*duty2) * 20000 / 16383);
 }
 
+static esp_err_t servo_tick(void)
+{
+    xSemaphoreTake(s_motion_lock, portMAX_DELAY);
+    esp_err_t result = ESP_OK;
+    bool moving = s_step < s_steps;
+    for (int i = 0; i <= SERVO_2; i++) {
+        uint8_t angle = s_angle[i];
+        if (moving) {
+            int delta = s_goal[i] - s_from[i];
+            angle = s_from[i] + delta * (s_step + 1) / s_steps;
+        }
+        esp_err_t ret = apply_angle((servo_id_t)i, angle);
+        if (ret != ESP_OK) result = ret;
+    }
+    if (moving && result == ESP_OK) s_step++;
+    xSemaphoreGive(s_motion_lock);
+    return result;
+}
+
 /**
- * @brief 后台"保持运行"任务: 周期性把两路角度同步到硬件
- *        作用: 防止任何路径(包括其他模块误改)导致舵机失力/跳变
+ * @brief 推进双路轨迹并应用横滚偏置，LEDC 自行维持已提交的脉冲。
  */
 static void servo_keep_alive_task(void *arg)
 {
@@ -266,7 +366,7 @@ static void servo_keep_alive_task(void *arg)
     uint32_t last_diag_tick = 0;
 
     while (1) {
-        esp_err_t ret = servo_apply_both();
+        esp_err_t ret = servo_tick();
 
         /* 每 10 秒输出一次诊断信息 */
         uint32_t now_tick = xTaskGetTickCount();

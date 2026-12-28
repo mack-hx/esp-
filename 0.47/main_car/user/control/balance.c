@@ -5,6 +5,9 @@
  */
 
 #include "balance.h"
+#include "terrain.h"
+#include "hold_control.h"
+#include "gravity_rates.h"
 #include "esp_timer.h"
 #include "param.h"
 #include "speed_pid.h"
@@ -25,7 +28,9 @@
 #include "nvs_flash.h"
 #include "nvs.h"
 #include <math.h>
+#include <string.h>
 #include "freertos/task.h"
+#include "balance_math.h"
 
 static const char *TAG = "BALANCE";
 
@@ -41,17 +46,7 @@ static const char *TAG = "BALANCE";
 /* 跟踪采样周期 (ms): 100Hz */
 #define BAL_TRACE_PERIOD_MS 10
 
-/* 蹲姿增益调度的腿角区间 (°):
- * 腿越短 (角度越大) 车身等效转动惯量越小, 同一内环增益的环路增益越大。
- * 蹲姿的 P 和 D 要分开缩, 因为两者在这台车上干的事不一样:
- *   - D 项是自激的来源 (8~11Hz 抖动时 out 的 3/4 来自 D), 必须多缩;
- *   - P 项是"站得住"的刚度, 缩太狠 (×0.40 时 KP_eff 只有 7.2) 就顶不动,
- *     位置环要 5° 前倾时只给 36% 输出 → 蹲着站不住。
- * 所以蹲姿: P 缩到 0.55 (KP_eff 9.9), D 缩到 0.50 (KD_eff 0.55)。 */
-#define BAL_GAIN_STAND_ANGLE    40.0f   /* 站姿腿角 (°) */
-#define BAL_GAIN_CROUCH_ANGLE  100.0f   /* 蹲姿腿角 (°) */
-#define BAL_GAIN_CROUCH_KP       0.55f  /* 蹲姿 P 倍率: 蹲下顶不动就加大 */
-#define BAL_GAIN_CROUCH_KD       0.50f  /* 蹲姿 D 倍率: 蹲下打摆就减小 */
+/* 蹲姿增益调度的腿角区间与倍率定义在 balance_math.h (离线测试共用)。 */
 
 /* ================= 模块内部状态 ================= */
 
@@ -75,6 +70,7 @@ static float s_gyro_lpf = 0.0f;
 static bool  s_lpf_primed = false;
 
 /* 航向角速度 (°/s, 左转为正) 与其低通状态 */
+static hold_state_t s_hold;
 static float s_yaw_rate = 0.0f;
 static float s_yaw_lpf = 0.0f;
 static bool  s_yaw_lpf_primed = false;
@@ -90,7 +86,11 @@ static bool  s_yaw_lpf_primed = false;
  * 时静置 pitch ±0.50°/gyro ±6.9, 是干净的)。 */
 
 /* 本周期算出的配平补偿量 (°), 供 UI / 网页观察 */
+#define BAL_TRIM_SLEW_DPS 20.0f  /* 俯仰配平量变化上限 (°/s) */
 static float s_trim_comp = 0.0f;
+static float s_terrain;
+static float s_speed_error_weight;
+static uint8_t s_left_pwm, s_right_pwm;
 
 /* 位置环的轮速阻尼项 (%), 直接叠加在平衡环输出上 (不随蹲姿缩放) */
 static float s_wheel_damp = 0.0f;
@@ -116,17 +116,14 @@ static float s_tgt_diff     = 0.0f;   /* 斜坡后的实际目标差 */
  *                   目标退到 0 后冻结, 车被推离锚点时位置环把它拉回 */
 static float s_pos_target_cm = 0.0f;
 
-/* ========== 轮速统计 (300ms 滑动窗口) ==========
- * 换算公式: rpm = 脉冲数 × 60 / (窗口秒数 × 44 × gear)
+/* ========== 轮速统计 (10 周期滑动窗口, 定义见 balance_math.h) ==========
+ * 换算公式: rpm = 脉冲数 × 60 / (实测窗口秒数 × 44 × gear)
  *   44 = 编码器每转脉冲数 (装在电机轴上), gear = 减速比 (默认 30)
- * 量化台阶 (1 个脉冲对应多少 rpm) 依赖 gear: 10ms 窗口 4.55 rpm,
- *   100ms 窗口 0.45 rpm, 300ms 窗口 0.15 rpm。
+ *   实测窗口秒数 = 首槽采样时刻到当前时刻, 控制周期抖动时按真实时间折算。
+ * 量化台阶 (1 个脉冲对应多少 rpm) 依赖 gear: 100ms 窗口 0.45 rpm。
  * 不走 encoder_get_rpm(): 它的快照状态与 UI 编码器页共用。 */
-#define SPD_RPM_WIN_MS    300
-#define SPD_RPM_WIN_CYCLES (SPD_RPM_WIN_MS / CONTROL_PERIOD_MS)
 static int   s_enc_last_cnt[2] = {0, 0};  /* 上个周期末的编码器计数值 */
-static int   s_enc_win_cnt    = 0;        /* 轮速窗口已过的控制周期数 */
-static int   s_enc_acc_pulse[2] = {0, 0}; /* 轮速窗口内累计的脉冲数 */
+static balance_rpm_window_t s_rpm_win;
 static float s_rpm_raw[2]      = {0.0f, 0.0f}; /* 编码器空间的轮速 (左/右) */
 static float s_speed_fwd       = 0.0f;   /* 实测平均轮速 (前进为正, rpm) */
 static float s_diff_fwd        = 0.0f;   /* 实测 左−右 轮速差 (前进为正, rpm) */
@@ -150,6 +147,7 @@ static float s_roll_zero = 0.0f;   /* Roll 零点 (°), 配平时同步标定 */
 /* 修正链里扣掉配平表补偿、但**还没扣零点**的 pitch (配平采样要用) */
 static float s_pitch_corr = 0.0f;
 /* 原始 roll (未扣零点), 配平采样要用 */
+static bool s_roll_fresh;
 static float s_roll_corr = 0.0f;
 
 /* 配平采样状态: 控制任务连续采 CALIB_SAMPLES 个点取平均 */
@@ -163,15 +161,6 @@ static bool  s_calib_active = false;
 #define BAL_NVS_NS        "bal"
 #define BAL_NVS_KEY_PITCH_ZERO  "pz"
 #define BAL_NVS_KEY_ROLL_ZERO   "rz"
-
-/* ========== 起立时的自动配平零点微调 (°) ==========
- * 起立时如果车相对"上次标定的姿态"几乎没变 (|pitch| 在这个范围内),
- * 就重新采一次零点并落盘, 顺带修掉加速度计零偏 + 陀螺零偏随温度的漂移。
- * 容差就是"允许修正的最大角度", 故意取小 (1°):
- * 零点定的是**平衡点**, 差 1° 以上就意味着车会带着一个倾角站立。
- * 真正的重新定义走 App 的「配平」按钮 (手动配平永远覆盖)。
- * 偏差超过 1° 时不动零点, 只在日志里提示用户按「配平」。 */
-#define BAL_AUTO_ZERO_TOL 1.0f
 
 /* ================= 内部辅助 ================= */
 
@@ -246,58 +235,76 @@ static void balance_reset_pid(void)
     /* 目标轮速也归零: 摔倒 / 停机时不能还挂着"往前走"的目标 */
     s_tgt_avg  = 0.0f;
     s_tgt_diff = 0.0f;
+    s_speed_error_weight = 0.f;
+    s_hold = (hold_state_t){0};
+    s_yaw_lpf_primed = false;
 }
 
 /**
- * @brief 读配平表, 算本周期要减掉的"腿弯曲带来的俯仰角" (°)
- * @param phi      当前舵机角 (°)
- * @param phi_home 舵机中心角 (°) —— 补偿在这一档为 0
- * @return 补偿量 (°)
- * @note  表里没数据 (点数 < 2) 时返回 0。
- *   两路舵机镜像安装, 逻辑角始终相同, 一次查询即可, 不分左右。
+ * @brief 按腿指令角查表并限制俯仰配平量的变化速度。
+ * @param left,right 叠加横滚偏置后的左右腿指令角 (°)
+ * @param phi_home 配平参考腿角 (°)
+ * @param dt 控制周期 (s)
+ * @return 本周期实际采用的俯仰配平量 (°)
  */
-static float balance_trim_compensation(float phi, float phi_home)
+static float balance_trim_compensation(float left, float right, float phi_home, float dt)
 {
-    s_trim_comp = trim_pitch(phi, phi_home);
+    static bool initialized = false;
+    float target = .5f * (trim_pitch(left, phi_home) + trim_pitch(right, phi_home));
+    if (!initialized) {
+        s_trim_comp = target;
+        initialized = true;
+    } else {
+        float step = BAL_TRIM_SLEW_DPS * dt;
+        s_trim_comp += fminf(fmaxf(target - s_trim_comp, -step), step);
+    }
     return s_trim_comp;
 }
 
 /**
  * @brief 计算蹲姿增益倍率 (按当前腿角在站姿与蹲姿之间线性过渡)
- * @param crouch_k 蹲姿处的倍率 (站姿恒为 1.0)
+ * @param crouch_k 蹲姿处的倍率 (站姿另行修正)
  * @return 该通道的增益倍率
  * @note  腿角取两路舵机的逻辑角 (镜像安装, 两路相同), 用 SERVO_1 即可
  */
 static float balance_posture_gain(float crouch_k)
 {
     float ang = (float)servo_get_angle(SERVO_1);
+    return balance_drive_gain(ang, crouch_k);
+}
 
-    if (ang <= BAL_GAIN_STAND_ANGLE) return 1.0f;
-    if (ang >= BAL_GAIN_CROUCH_ANGLE) return crouch_k;
+/* PCNT 达到高/低限时硬件清零。两个采样点间的正常增量小于半个限值。 */
+static int balance_encoder_delta(int current, int previous)
+{
+    return balance_encoder_delta_wrap(current, previous,
+                                      ENCODER_PCNT_HIGH_LIMIT, ENCODER_PCNT_LOW_LIMIT);
+}
 
-    float t = (ang - BAL_GAIN_STAND_ANGLE) /
-              (BAL_GAIN_CROUCH_ANGLE - BAL_GAIN_STAND_ANGLE);
-    return 1.0f - t * (1.0f - crouch_k);
+/* 轮速取最近 10 个采样间隔的总脉冲数，分母使用该窗口的实测时长。 */
+static void balance_update_rpm(int d1, int d2, int64_t now_us, float gear)
+{
+    balance_rpm_window_push(&s_rpm_win, d1, d2, now_us, gear, s_rpm_raw);
 }
 
 /**
  * @brief 读传感器, 填到 s_data 的输入段
  * @note  MPU 没接时姿态/角速度填 0, 不阻塞控制任务
  */
-static void balance_read_sensors(void)
+static void balance_read_sensors(float dt)
 {
     /* --- MPU9250: 姿态角 + 角速度, 一次 I2C 读同时拿到 ---
      * ⚠ 不能分两次调 get_euler_angle() 和 read_gyro(): 那是两次独立的
      *   I2C 事务, 数据不同时刻。平衡环的 D 项(角速度阻尼)依赖姿态角与
      *   角速度的严格对应, 错位会让阻尼失准甚至激起振荡。 */
+    s_left_pwm = servo_get_pwm_angle(SERVO_1);
+    s_right_pwm = servo_get_pwm_angle(SERVO_2);
     if (s_mpu_ready) {
         euler_angle_t euler = {0};
         mpu9250_axis_t gyro = {0};
 
         if (mpu9250_get_pose(&euler, &gyro) == ESP_OK) {
-            float phi = (float)servo_get_angle(SERVO_1);
-            float comp = balance_trim_compensation(phi,
-                                                   param_get_float(PARAM_SERVO_CENTER));
+            float comp = balance_trim_compensation(s_left_pwm, s_right_pwm,
+                                                   param_get_float(PARAM_SERVO_CENTER), dt);
 
             s_data.pitch_raw = euler.pitch;
             s_data.roll      = euler.roll;  /* 横滚角存入全局状态 */
@@ -306,12 +313,8 @@ static void balance_read_sensors(void)
             s_data.pitch     = s_pitch_corr - s_pitch_zero;
             s_data.trim_comp = comp;
 
-            /* 俯仰方向角速度: 取 MPU 的 X 轴 (车体俯仰的旋转轴),
-             * 乘 GYRO_PITCH_SIGN 修正装配方向。详见 mpu9250.c 的
-             * mpu9250_fuse_euler 注释, 以及 balance.h 顶部的方向常量说明。
-             * ⚠ 本工程符号: 前倾 (车头往下) 时 pitch 与角速度**都是负数**,
-             *   实测前倾时 gyro 与 pitch 同号, 所以 GYRO_PITCH_SIGN 取 +1。 */
-            float rate = gyro.x * GYRO_PITCH_SIGN;
+            gravity_rates_t rates = gravity_rates(euler.pitch, euler.roll, gyro.x, gyro.y, gyro.z);
+            float rate = rates.pitch * GYRO_PITCH_SIGN;
 
             /* 一阶低通滤高频噪声。系数越小越平滑但延迟越大,
              * 延迟大了阻尼会变弱 —— 这是个权衡, gyro_lpf 滑块就是调它 */
@@ -326,21 +329,19 @@ static void balance_read_sensors(void)
              * 详见文件顶部"陀螺滤波"的说明。高频增益由 lqr_kd 本身限制 */
             s_data.gyro = s_gyro_lpf;
 
-            /* 航向角速度: 车体绕竖直轴转动 = 绕 MPU 的 **Y 轴** (见 mpu9250.c
-             * 的姿态积分: yaw 用 gyro.y, roll 用 gyro.z, pitch 用 gyro.x)。
-             * gyro.z 是横滚角速度, 不能用作航向。 */
-            float yaw_rate = gyro.y * GYRO_YAW_SIGN;
+            float yaw_rate = rates.yaw * GYRO_YAW_SIGN;
             if (!s_yaw_lpf_primed) {
                 s_yaw_lpf = yaw_rate;
                 s_yaw_lpf_primed = true;
             } else {
-                s_yaw_lpf += a * (yaw_rate - s_yaw_lpf);
+                s_yaw_lpf += dt / (.045f + dt) * (yaw_rate - s_yaw_lpf);
             }
             s_yaw_rate = s_yaw_lpf;
             
             /* Roll 角更新到舵机补偿模块 (扣配平零点, 正值=右侧高) */
             s_roll_corr = euler.roll;                   /* 配平采样用 */
             servo_set_roll_angle(s_roll_corr - s_roll_zero);
+            s_roll_fresh = true;
         }
     } else {
         s_data.pitch     = 0.0f;
@@ -352,7 +353,7 @@ static void balance_read_sensors(void)
         s_yaw_lpf_primed = false;
     }
 
-    /* --- 编码器: 每周期取增量 (里程计) + 300ms 滑动窗口统计轮速 ---
+    /* --- 编码器: 每周期取增量 (里程计) + 100ms 滑动窗口统计轮速 ---
      * 台阶大小依赖 gear 参数 (见上面那段注释)。
      * 自己记快照, 不走 encoder_get_rpm(): 它与 UI 编码器调试页共用同一份状态。
      * 计数每周期 (10ms) 取一次: 里程计速度反馈 (位置保持环的阻尼项) 需要它。 */
@@ -362,38 +363,15 @@ static void balance_read_sensors(void)
     {
         int c1 = encoder_get_count(ENCODER_1);
         int c2 = encoder_get_count(ENCODER_2);
-        /* 用 int16 取模差值: PCNT 计数到 ±32767 会回绕,
-         * 直接按 int 相减会得到 65535 的假增量 (假的巨大转速) */
-        int d1 = (int16_t)(c1 - s_enc_last_cnt[0]);
-        int d2 = (int16_t)(c2 - s_enc_last_cnt[1]);
+        int d1 = balance_encoder_delta(c1, s_enc_last_cnt[0]);
+        int d2 = balance_encoder_delta(c2, s_enc_last_cnt[1]);
         s_enc_last_cnt[0] = c1;
         s_enc_last_cnt[1] = c2;
 
         odom_update((int)(BAL_ENC_FWD_SIGN * d1),
                     (int)(BAL_ENC_FWD_SIGN * d2));
 
-        /* 累加脉冲数, 攒够 300ms 再换算轮速 (给速度环/UI 用) */
-        s_enc_acc_pulse[0] += d1;
-        s_enc_acc_pulse[1] += d2;
-    }
-
-    s_enc_win_cnt++;
-    if (s_enc_win_cnt >= SPD_RPM_WIN_CYCLES) {
-        s_enc_win_cnt = 0;
-
-        {
-            float win_sec = (float)(SPD_RPM_WIN_CYCLES * CONTROL_PERIOD_MS) / 1000.0f;
-            /* rpm = 脉冲数 / 每转脉冲数 / 窗口秒数 × 60 / 减速比
-             * ⚠ 这里的 gear 来自参数表 (默认 30): 编码器装在电机轴上,
-             *   轮子转一圈对应 44×30 = 1320 个脉冲。
-             *   量化台阶 = 60/(win_sec × 44 × gear) = 0.15 rpm @300ms/gear=30
-             *   —— 改 gear 必须重算 (见文件头的注释)。 */
-            float k = 60.0f / (win_sec * ENCODER_PULSES_PER_REV * gear);
-            s_rpm_raw[0] = (float)s_enc_acc_pulse[0] * k;
-            s_rpm_raw[1] = (float)s_enc_acc_pulse[1] * k;
-            s_enc_acc_pulse[0] = 0;
-            s_enc_acc_pulse[1] = 0;
-        }
+        balance_update_rpm(d1, d2, esp_timer_get_time(), gear);
     }
 
     /* 换算成"前进为正": 编码器正方向 = 车尾方向, 要取反 (见 balance.h) */
@@ -456,6 +434,7 @@ static int64_t balance_uptime_sec(void)
 
     /* 用 !(x <= lim) 而不是 (x > lim): NaN 的比较永远返回 false,
      * 不能让"数据坏了"被当成"条件通过" */
+    if (!s_roll_fresh || fabsf(s_speed_fwd) + .5f * fabsf(s_diff_fwd) > 5.f) return false;
     if (!(fabsf(s_data.pitch) <= pitch_lim)) return false;
     if (!(fabsf(s_data.gyro)  <= rate_lim))  return false;
     return true;
@@ -469,6 +448,7 @@ static void balance_state_machine(float dt)
 {
     bool fallen = balance_check_fallen(s_data.pitch);
 
+    if (s_state != BAL_STATE_BALANCING) s_pos_target_cm = odom_get_position_cm();
     switch (s_state) {
         case BAL_STATE_IDLE:
             break;   /* 未启用, 什么都不做 */
@@ -516,7 +496,9 @@ static void balance_state_machine(float dt)
                  * FALLEN→STANDBY→BALANCING 的自动恢复路径就走不到了。
                  * 摔倒只需要刹车 + 清积分。 */
                 balance_reset_pid();
+                balance_clear_move();
                 motor_brake_all();
+                servo_hold_pose();
                 s_out_ramp = BAL_RAMP_START_PCT;   /* 下次起立重新从缓启动 */
                 if (mqtt_client_is_connected()) {
                     char params[128];
@@ -543,28 +525,6 @@ static void balance_state_machine(float dt)
         default:
             break;
     }
-}
-
-/**
- * @brief 把当前值朝目标值挪一步 (加速慢、减速快)
- * @param cur  当前值
- * @param tgt  目标值
- * @param up   往正方向走的一步上限
- * @param down 往负方向走的一步上限
- * @return 挪动后的值
- */
-static float balance_move_toward(float cur, float tgt, float up, float down)
-{
-    float d = tgt - cur;
-    if (d > 0.0f) {
-        float s = (d < up) ? d : up;
-        return cur + s;
-    }
-    if (d < 0.0f) {
-        float s = (-d < down) ? -d : down;
-        return cur - s;
-    }
-    return cur;
 }
 
 /**
@@ -633,15 +593,15 @@ static void balance_update_target(float dt)
         cmd_diff = 0.0f;
     }
 
-    float step_up   = BAL_SPD_RAMP_UP   * dt;
+    float standing = fminf(1.f, fmaxf(0.f, (70.f - servo_get_angle(SERVO_1)) / 30.f));
+    float step_up = (BAL_SPD_RAMP_UP - 50.f * standing) * dt;
     float step_down = BAL_SPD_RAMP_DOWN * dt;
-    s_tgt_avg  = balance_move_toward(s_tgt_avg,  cmd_avg,  step_up, step_down);
-    s_tgt_diff = balance_move_toward(s_tgt_diff, cmd_diff, step_up, step_down);
+    s_tgt_avg  = terrain_ramp(s_tgt_avg,  cmd_avg,  step_up, step_down);
+    s_tgt_diff = terrain_ramp(s_tgt_diff, cmd_diff, step_up, step_down);
 
     /* --- 锚点位置: 非平衡态或目标轮速非 0 时跟随当前位置, 否则冻结 --- */
-    if (s_state != BAL_STATE_BALANCING || s_tgt_avg != 0.0f) {
-        s_pos_target_cm = odom_get_position_cm();
-    }
+    s_pos_target_cm = hold_anchor(s_pos_target_cm, odom_get_position_cm(), s_tgt_avg,
+                                  s_state == BAL_STATE_BALANCING);
 }
 
 /**
@@ -660,10 +620,15 @@ static float balance_update_position(float dt)
         return 0.0f;
     }
 
-    float err  = s_pos_target_cm - cur;
-    float vel  = odom_get_velocity_cmps();
+    float err = s_pos_target_cm - cur;
+    float vel = odom_get_velocity_cmps();
+    int pose = servo_get_angle(SERVO_1);
     float lean = lqr_pos_lean(err, vel) + lqr_pos_integral(dt, err, vel);
-    s_data.pos_out = fminf(fmaxf(lean, -LQR_LEAN_MAX), LQR_LEAN_MAX);
+    float low = fmaxf(0.f, 1.f - fmaxf(0.f, fabsf(vel)-LQR_VEL_LO)/(LQR_VEL_HI-LQR_VEL_LO));
+    lean -= .03f * vel * low;
+    lean += hold_trim(&s_hold,dt,err,vel,s_data.gyro,servo_get_roll_angle(),pose,
+                      s_tgt_avg == 0.f && s_tgt_diff == 0.f && s_roll_fresh);
+    s_data.pos_out = terrain_lean(fminf(fmaxf(lean, -LQR_LEAN_MAX), LQR_LEAN_MAX), s_terrain);
     return s_data.pos_out;
 }
 
@@ -693,13 +658,19 @@ static void balance_control_step(float dt)
      * w = min(1, |目标轮速| / BAL_POS_BLEND_RPM); 本工程 pitch 前倾为负,
      * 速度环输出已按此约定, 位置环输出前倾为正, 故取负号。
      * w=0 时位置环独占, 速度环清零 (不留积分)。 */
+    float mismatch = terrain_speed_error(s_speed_fwd, s_diff_fwd, s_tgt_avg, s_tgt_diff);
+    s_speed_error_weight = terrain_follow_error(s_speed_error_weight, mismatch, dt);
+    if (s_speed_error_weight > .9f) {
+        speed_pid_reset();
+    }
     float pos_lean = balance_update_position(dt);
     float w = fabsf(s_tgt_avg) / BAL_POS_BLEND_RPM;
     if (w > 1.0f) w = 1.0f;
 
+    w = w * w * (3.0f - 2.0f * w);
     float spd_pitch = 0.0f;
     if (w > 0.0f) {
-        spd_pitch = speed_pid_update(dt, s_speed_fwd, s_tgt_avg);
+        spd_pitch = speed_pid_update(dt, s_speed_fwd, s_tgt_avg) - s_hold.bias;
     } else {
         speed_pid_reset();
     }
@@ -726,27 +697,23 @@ static void balance_control_step(float dt)
     if (target_pitch >  pitch_cap) target_pitch =  pitch_cap;
     if (target_pitch < -pitch_cap) target_pitch = -pitch_cap;
 
-    s_data.target_pitch = target_pitch;
+    s_data.target_pitch = terrain_pitch_limit(target_pitch, s_terrain, s_speed_error_weight, w);
 
-    /* --- 差速环 (转向): 左−右 轮速差 → 两轮输出的差 ---
-     * 转向时两轮反向转 (原地转), 平均轮速保持 0, 平衡环照常扶住车身。
-     * 偏航阻尼: 车头被带偏时用轮速差拉回。死区避开编码器/陀螺噪声,
-     * 限幅避免单侧轮悬空打滑时空转的那条腿被越拱越快。 */
-    float yaw_tgt = s_tgt_diff;
-    if (fabsf(s_yaw_rate) > YAW_DAMP_MIN_RATE) {
-        float damp = YAW_DAMP_K * s_yaw_rate;
-        if (damp >  YAW_DAMP_MAX_RPM) damp =  YAW_DAMP_MAX_RPM;
-        if (damp < -YAW_DAMP_MAX_RPM) damp = -YAW_DAMP_MAX_RPM;
-        yaw_tgt -= damp;
-    }
+    bool straight = s_state == BAL_STATE_BALANCING && s_roll_fresh &&
+                    fabsf(s_tgt_diff) < .01f &&
+                    (fabsf(s_tgt_avg) > 1.f || fabsf(s_speed_fwd) > 4.f);
+    bool reliable = fabsf(s_data.gyro) < 45.f && fabsf(servo_get_roll_angle()) < 28.f &&
+                    s_speed_error_weight < .8f;
+    float yaw_tgt = s_tgt_diff + hold_steer(&s_hold,s_yaw_rate,dt,straight,reliable);
     float yaw = steer_pid_update(dt, s_diff_fwd, yaw_tgt);
     s_data.yaw_out = yaw;
 
     /* --- 内环: LQR 倾角/角速度反馈 → 电机输出 ---
      * 蹲姿按腿角分别缩放 P / D: P 决定顶不顶得动, D 决定抖不抖 */
+    float damping = hold_damping(&s_hold,s_data.gyro,s_data.pitch,dt);
     s_data.bal_out = lqr_balance_out(s_data.pitch - s_data.target_pitch, s_data.gyro,
                                      balance_posture_gain(BAL_GAIN_CROUCH_KP),
-                                     balance_posture_gain(BAL_GAIN_CROUCH_KD));
+                                     balance_posture_gain(BAL_GAIN_CROUCH_KD) * damping);
     /* 轮速阻尼: 刹车不走倾角, 直接反拉电机 (不随蹲姿缩放, 蹲姿也要刹得住) */
     s_data.bal_out += s_wheel_damp;
 
@@ -772,6 +739,13 @@ static void balance_control_step(float dt)
     if (out_b >  out_lim) out_b =  out_lim;
     if (out_b < -out_lim) out_b = -out_lim;
 
+    /* 每轮独立计算超速；反向制动和主动转向的目标差速保留。 */
+    float side_a = BAL_MOTOR_A_IS_LEFT ? .5f : -.5f;
+    float residual = 2.f * side_a * (s_diff_fwd - s_tgt_diff);
+    out_a = hold_drive(out_a, s_speed_fwd + side_a*s_diff_fwd, s_tgt_avg + side_a*s_tgt_diff,
+                       residual, s_data.pitch, s_data.gyro);
+    out_b = hold_drive(out_b, s_speed_fwd - side_a*s_diff_fwd, s_tgt_avg - side_a*s_tgt_diff,
+                       -residual, s_data.pitch, s_data.gyro);
     s_data.motor_a = (int8_t)out_a;
     s_data.motor_b = (int8_t)out_b;
 
@@ -904,7 +878,8 @@ static void balance_task(void *arg)
         if (dt > 0.1f) dt = 0.1f;
 
         /* 1) 采样 (只写 s_data 的输入段, 不需要加锁: 只有本任务写输入) */
-        balance_read_sensors();
+        s_roll_fresh = false;
+        balance_read_sensors(dt);
 
         /* 1.5) 配平采样 (只记录 pitch, 不碰电机) */
         balance_calib_step();
@@ -912,11 +887,22 @@ static void balance_task(void *arg)
         balance_state_machine(dt);
 
         /* 2.6) 横滚闭环: 只在平衡起立时生效, 用左右腿长差把车身横滚拉回 0 */
-        roll_comp_set_enable(false);   /* 0.43 默认关闭: 开启后舵机抖动会串进姿态 */
+        static uint32_t last_pose;
+        uint32_t pose = servo_get_change_seq();
+        int left = servo_get_angle(SERVO_1), right = servo_get_angle(SERVO_2);
+        bool level = s_enabled && s_state == BAL_STATE_BALANCING && !s_calib_active &&
+                     s_roll_fresh && pose == last_pose && left == right;
+        float margin = fminf(left - SERVO_LIMIT_MIN, SERVO_LIMIT_MAX - left);
+        roll_comp_set_motion(margin, fabsf(s_tgt_diff) >= 1.f || fabsf(s_data.gyro) >= 45.f);
+        s_terrain = level ? terrain_weight(s_terrain, servo_get_roll_angle(),
+                                           s_left_pwm - s_right_pwm, dt) : 0.f;
+        last_pose = pose;
+        roll_comp_set_enable(level);
         {
             roll_comp_output_t roll_out;
             roll_comp_calculate(dt, servo_get_roll_angle(), &roll_out);
-            servo_set_roll_trim(roll_out.left_comp, roll_out.right_comp);
+            servo_set_roll_trim(terrain_pwm_delta(roll_out.left_comp),
+                                terrain_pwm_delta(roll_out.right_comp));
         }
 
         /* 2.5) 陀螺零偏慢漂跟随的开关
@@ -966,7 +952,7 @@ static void balance_task(void *arg)
 
         /* --- 调试跟踪: 采一条样存进环形缓冲 (不碰串口) --- */
         static TickType_t s_trace_tick = 0;
-        static bool s_trace_was_balancing = false;
+        static bool s_trace_attempt_active = false;
         TickType_t now_t = xTaskGetTickCount();
         if (now_t - s_trace_tick >= pdMS_TO_TICKS(BAL_TRACE_PERIOD_MS)) {
             s_trace_tick = now_t;
@@ -992,18 +978,17 @@ static void balance_task(void *arg)
             ts.tdiff   = s_tgt_diff;
             ts.diff    = s_diff_fwd;
             ts.st      = (int8_t)s_state;
+            ts.leg_left_cmd = s_left_pwm;
+            ts.leg_right_cmd = s_right_pwm;
+            ts.pitch_raw = s_data.pitch_raw;
+            ts.trim_comp = s_data.trim_comp;
             trace_push(&ts);
         }
 
-        /* 状态从"平衡中"变成别的 → 请求把最近几秒的现场回灌到串口。
-         * 触发场景: 摔了 / 关了平衡 / 退出了 —— 不用卡时间点去抓。
-         * 真正的打印在 trace 组件的独立任务里做, 这里只是发个信号。 */
-        if (s_state != BAL_STATE_BALANCING && s_trace_was_balancing) {
-            s_trace_was_balancing = false;
-            trace_request_dump();
-        } else if (s_state == BAL_STATE_BALANCING) {
-            s_trace_was_balancing = true;
-        }
+        /* 起立门控期间取消、摔倒或正常停机都保存最近一次试验。 */
+        bool active = s_state == BAL_STATE_STANDBY || s_state == BAL_STATE_BALANCING;
+        if (s_trace_attempt_active && !active) trace_request_dump();
+        s_trace_attempt_active = active;
     }
 }
 
@@ -1016,6 +1001,9 @@ esp_err_t balance_init(void)
     speed_pid_init();
     steer_pid_init();
     lqr_pos_integral_reset();
+    /* 0.47 实测: 左轮编码器读数为 0, 位置/速度只有真实值约一半; 位置积分在低速时
+     * 累积到 2.5~3°, 速度一起来又按 0.3s 泄放, 相位滞后于回位需求 → 关掉积分待验证 */
+    lqr_pos_integral_set_enable(false);
     odom_init();
     s_lpf_primed = false;
 
@@ -1036,9 +1024,7 @@ esp_err_t balance_init(void)
      * (否则会拿"从 0 开始"的计数差算出一个假的巨大转速) */
     s_enc_last_cnt[0] = encoder_get_count(ENCODER_1);
     s_enc_last_cnt[1] = encoder_get_count(ENCODER_2);
-    s_enc_win_cnt    = 0;
-    s_enc_acc_pulse[0] = 0;
-    s_enc_acc_pulse[1] = 0;
+    balance_rpm_window_reset(&s_rpm_win, esp_timer_get_time());
     s_rpm_raw[0]      = 0.0f;
     s_rpm_raw[1]      = 0.0f;
     s_speed_fwd       = 0.0f;
@@ -1112,21 +1098,6 @@ esp_err_t balance_set_enable(bool on)
         servo_set_balance_mode(true);  // 启用 Roll 补偿
         s_out_ramp = BAL_RAMP_START_PCT;   /* 起立软启动: 输出限幅从缓开始 */
 
-        /* --- 自动微调配平零点 (断电保存) ---
-         * 车相对上次标定的姿态几乎没变时, 重新采一次零点并落盘,
-         * 修掉加速度计/陀螺零偏随温度的漂移。
-         * 偏差超过 1° 说明零点已经不准了 (或者车没扶到平衡点),
-         * 这时不动零点, 只提示用户按 App 的「配平」重新定义。 */
-        if (fabsf(pitch) <= BAL_AUTO_ZERO_TOL) {
-            ESP_LOGI(TAG, "起立: pitch=%.2f° 与上次标定一致, 自动微调配平零点",
-                     (double)pitch);
-            balance_calibrate();
-        } else {
-            ESP_LOGW(TAG, "起立: pitch=%.2f° 偏离上次标定的姿态 (>%.1f°), "
-                          "不自动改零点 —— 请把车扶到平衡点后按 App 的「配平」按钮",
-                     (double)pitch, (double)BAL_AUTO_ZERO_TOL);
-        }
-
         ESP_LOGI(TAG, "平衡控制已启动, 等待连续稳定 %.0fms 后输出 "
                       "(需 |pitch|<%.0f° 且 |角速度|<%.0f°/s)",
                  (double)param_get_float(PARAM_ARM_TIME),
@@ -1139,6 +1110,7 @@ esp_err_t balance_set_enable(bool on)
         balance_arm_reset();
         balance_clear_move();        /* 直驱也要停 */
         motor_brake_all();
+        servo_hold_pose();
         /* 舵机保持当前角度不动 (退出平衡不回中, 避免腿突然弹开) */
         ESP_LOGI(TAG, "平衡控制已停止, 电机刹车, 舵机保持当前角度");
     }
@@ -1159,6 +1131,7 @@ esp_err_t balance_emergency_stop(void)
     balance_reset_pid();       /* 清积分, 避免下次启动猛冲 */
     balance_clear_move();      /* 直驱指令也要清掉 */
     motor_brake_all();
+    servo_hold_pose();
     return ESP_OK;
 }
 
@@ -1191,7 +1164,8 @@ esp_err_t balance_set_move(bal_move_t dir, int8_t level_pct)
 
     /* 指令变了才清速度环/差速环的积分:
      * 积分是"上一个指令"攒的, 换了方向还留着 → 一按就猛冲一下。
-     * (App 每秒会补发一次同样的指令, 指令没变时不能清) */    if (s_move_dir != dir || s_move_level != lvl) {
+     * (App 每秒会补发一次同样的指令, 指令没变时不能清) */
+    if (s_move_dir != dir || s_move_level != lvl) {
         speed_pid_reset();
         steer_pid_reset();
     }
