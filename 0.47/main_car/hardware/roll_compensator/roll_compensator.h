@@ -12,38 +12,15 @@
 #include <stdint.h>
 #include <stdbool.h>
 
-/* ========== 增益 (输出 = 舵机角度差, 单位 °) ==========
- * 机构实测: 舵机差 30° 只产生约 4° 横滚 (≈0.14 °/°), 增益按此放大 */
-#define ROLL_KP           2.00f   /* °舵机 / °横滚 */
-#define ROLL_KI           0.40f   /* °舵机 / (°·s) */
-#define ROLL_KD           0.10f   /* °舵机 / (°/s) */
-#ifndef ROLL_COMP_SIGN
-#define ROLL_COMP_SIGN    (-1)    /* +1 = 高侧收腿(角度增大); 实测角度增大抬高该侧, 取 -1 */
-#endif
+/* 高侧收腿，低侧伸腿。连续响应每增加 4° 单腿指令至少改善 0.4°。 */
+#define ROLL_COMP_MAX 15.f
+#define ROLL_FAULT_ANGLE 35.f
+#define ROLL_DEADZONE .55f
+#define ROLL_SLEW_PER_S 8.f
+#define ROLL_RELEASE_PER_S 12.f
 
-/* ========== 限制 ========== */
-#define ROLL_DEADZONE     1.5f    /* ° 横滚死区: 车身本来就允许带一点倾角, 不硬掰到 0 */
-#define ROLL_SOFT_BAND    1.0f    /* ° 死区外平滑过渡带 */
-#define ROLL_COMP_MAX     15.0f   /* ° 单侧最大偏置 */
-#define ROLL_I_MAX_DEG    8.0f    /* ° 积分项单独贡献的上限 (只用来吃掉静态偏置) */
-
-/* 偏置变化率: 抬起比收回快。收回慢是为了不在横滚刚变平的瞬间"啪"地把腿收掉 */
-#define ROLL_SLEW_PER_S     30.0f /* °/s 偏置增大时的速率上限 */
-#define ROLL_RELEASE_PER_S  12.0f /* °/s 偏置回零时的速率上限 */
-
-/* 死区内积分泄放时间常数 (s): 车身已经够平时, 积分慢慢退, 让腿缓慢回中位。
- * 不做锁存 —— 坡道坡度变了仍能重新找平衡 */
-#define ROLL_I_RELEASE_TAU  3.0f
-
-/* ========== 无响应看门狗 ==========
- * 输出已经不小、横滚却几乎不动 → 该侧腿没受力 (悬空 / 打滑 / 卡住),
- * 此时继续积分只会攒出巨大的偏置, 落地的瞬间腿猛跳 (实测"一条腿抽风")。 */
-#define ROLL_RESP_MIN_OUT    3.0f  /* ° 输出超过它才开始判响应 */
-#define ROLL_RESP_MIN_RATE   2.0f  /* °/s 横滚变化率低于它算"没响应" */
-#define ROLL_RESP_TIMEOUT    0.6f  /* s 连续没响应多久后冻结积分 */
-
-/** 横滚异常阈值: 超过它认为车已经侧翻, 偏置退回 0 */
-#define ROLL_FAULT_ANGLE  35.0f
+/** @brief 根据舵机行程限制左右差动，并在快速俯仰或转弯时保持已有偏置。 */
+void roll_comp_set_motion(float margin, bool hold);
 
 /** 补偿输出结果 */
 typedef struct {

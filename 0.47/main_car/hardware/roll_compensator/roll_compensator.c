@@ -1,125 +1,89 @@
-/**
- * @file roll_compensator.c
- * @brief 横滚闭环实现 (PD + 弱积分, 输出左右舵机角度偏置)
+/** @file roll_compensator.c
+ *  @brief 左右腿横滚调平，输出为逻辑角度差动量。
  */
-
 #include "roll_compensator.h"
 #include <math.h>
 
-static bool  s_enabled = false;
-static float s_integral = 0.0f;   /* 积分项 (°·s 累积) */
-static float s_prev_roll = 0.0f;  /* 上周期横滚角 (°), 用于微分 */
-static float s_out = 0.0f;        /* 当前偏置 (°), 带变化率限制 */
-static float s_no_resp = 0.0f;    /* 连续无响应时长 (s) */
+static bool enabled, paused;
+static float filtered, offset, settling, margin = ROLL_COMP_MAX;
+static float start_error, start_offset;
+static int direction;
 
-static float clampf(float v, float lo, float hi)
+void roll_comp_reset(void)
 {
-    if (v < lo) return lo;
-    if (v > hi) return hi;
-    return v;
-}
-
-/* 死区软化: |e| ≤ band 内按平方过渡, 输出处处连续 */
-static float soft_deadband(float e)
-{
-    float a = fabsf(e);
-    if (a <= ROLL_DEADZONE) return 0.0f;
-    float x = (a - ROLL_DEADZONE) / ROLL_SOFT_BAND;
-    if (x > 1.0f) x = 1.0f;
-    float y = x * x * (3.0f - 2.0f * x);
-    return (e > 0.0f) ? y * (a - 0.5f * ROLL_DEADZONE)
-                      : -y * (a - 0.5f * ROLL_DEADZONE);
+    filtered = offset = settling = 0;
+    direction = 0;
+    paused = false;
+    margin = ROLL_COMP_MAX;
 }
 
 void roll_comp_init(void)
 {
     roll_comp_reset();
-    s_enabled = false;
-}
-
-void roll_comp_reset(void)
-{
-    s_integral = 0.0f;
-    s_prev_roll = 0.0f;
-    s_out = 0.0f;
-    s_no_resp = 0.0f;
+    enabled = false;
 }
 
 void roll_comp_set_enable(bool enable)
 {
-    if (!enable) {
-        s_integral = 0.0f;
-        s_prev_roll = 0.0f;
-        s_no_resp = 0.0f;
-    }
-    s_enabled = enable;
+    enabled = enable;
 }
 
 bool roll_comp_is_enabled(void)
 {
-    return s_enabled;
+    return enabled;
 }
 
-void roll_comp_calculate(float dt, float roll_deg, roll_comp_output_t *output)
+void roll_comp_set_motion(float travel, bool hold)
 {
-    if (!output) return;
+    margin = fminf(ROLL_COMP_MAX, fmaxf(0.f, travel));
+    paused = hold;
+}
 
-    if (!isfinite(roll_deg)) roll_deg = 0.0f;
-    if (!isfinite(dt) || dt <= 0.0f) dt = 0.01f;
-    if (dt > 0.1f) dt = 0.1f;
-
-    const bool valid = s_enabled && fabsf(roll_deg) < ROLL_FAULT_ANGLE;
-    float target = 0.0f;
-
-    if (valid) {
-        float err = soft_deadband(roll_deg);
-
-        /* 无响应看门狗: 出了力但横滚不动 = 该侧腿没受力, 冻结偏置和积分 */
-        float droll_rate = (roll_deg - s_prev_roll) / dt;
-        if (fabsf(s_out) > ROLL_RESP_MIN_OUT &&
-            fabsf(droll_rate) < ROLL_RESP_MIN_RATE) {
-            s_no_resp += dt;
-        } else {
-            s_no_resp = 0.0f;
+void roll_comp_calculate(float dt, float roll, roll_comp_output_t *out)
+{
+    if (!out) return;
+    if (!(dt > 0.f) || !isfinite(dt)) dt = .01f;
+    dt = fminf(dt, .05f);
+    if (!enabled || !isfinite(roll) || fabsf(roll) >= ROLL_FAULT_ANGLE) {
+        settling = filtered = 0;
+        direction = 0;
+        offset -= copysignf(fminf(fabsf(offset), ROLL_RELEASE_PER_S * dt), offset);
+    } else if (!paused) {
+        float previous = filtered;
+        filtered += dt / (.14f + dt) * (roll - filtered);
+        bool rising = fabsf(filtered) - fabsf(previous) > 3.f * dt;
+        settling = fminf(.60f, settling + dt);
+        float error = fabsf(filtered);
+        float band = fabsf(offset) < .01f ? 1.5f : ROLL_DEADZONE;
+        if (rising && error > band) {
+            /* 抬放中先等输入稳定，避免把地形变化算作腿部响应。 */
+            if (error > start_error + 1.5f) direction = 0;
+        } else if (settling >= .60f && error > band) {
+            int sign = filtered > 0 ? 1 : -1;
+            bool returning = sign * offset < 0;
+            if (sign != direction || returning) {
+                direction = sign;
+                start_offset = offset;
+                start_error = error;
+            }
+            /* 每段只按持续减小的残差放行后续行程。无响应时保持，反向始终可退。 */
+            bool advance = fabsf(offset - start_offset) < 4.f;
+            if (!advance && error <= start_error - .4f) {
+                start_offset = offset;
+                start_error = error;
+                advance = true;
+            }
+            if (returning || advance) {
+                float rate = fminf(returning ? ROLL_RELEASE_PER_S : ROLL_SLEW_PER_S,
+                                    2.5f * (error - ROLL_DEADZONE));
+                float next = offset + sign * rate * dt;
+                offset = returning && next * offset <= 0.f ? 0.f : next;
+            }
         }
-        const bool responsive = s_no_resp < ROLL_RESP_TIMEOUT;
-
-        if (err != 0.0f && responsive) {
-            s_integral += err * dt;
-            float i_lim = ROLL_I_MAX_DEG / (ROLL_KI > 1e-6f ? ROLL_KI : 1.0f);
-            s_integral = clampf(s_integral, -i_lim, i_lim);
-        } else {
-            /* 车身够平 或 该侧腿没受力: 积分缓慢泄放 (不锁存, 坡度变了能重新找平衡) */
-            s_integral *= expf(-dt / ROLL_I_RELEASE_TAU);
-        }
-
-        float rate = (roll_deg - s_prev_roll) / dt;
-        target = ROLL_KP * err + ROLL_KI * s_integral + ROLL_KD * rate;
-    } else {
-        s_integral = 0.0f;
-        s_no_resp = 0.0f;
     }
-
-    /* ROLL_COMP_SIGN 决定方向: 实测舵机角度增大抬高该侧, 故取 -1 —
-     * roll > 0 (右侧高) 时右腿角度减小 (伸腿) 把右侧压下来 */
-    target *= (float)ROLL_COMP_SIGN;
-    target = clampf(target, -ROLL_COMP_MAX, ROLL_COMP_MAX);
-
-    /* 变化率限制: 抬起快、收回慢, 避免横滚刚归零就把腿收掉 */
-    float step = ((fabsf(target) > fabsf(s_out)) ? ROLL_SLEW_PER_S
-                                                 : ROLL_RELEASE_PER_S) * dt;
-    
-    /* ⚠ 看门狗触发时冻结偏置，防止腿落地猛跳 */
-    bool in_watchdog = s_enabled && fabsf(s_out) > ROLL_RESP_MIN_OUT &&
-                       fabsf((roll_deg - s_prev_roll) / dt) < ROLL_RESP_MIN_RATE;
-    if (!in_watchdog) {
-        s_out += clampf(target - s_out, -step, step);
-    }
-    s_prev_roll = roll_deg;
-
-    output->roll_angle = roll_deg;
-    output->raw_out    = s_out;
-    /* 正值: 右腿角度增大(收腿), 左腿角度减小(伸腿) */
-    output->right_comp = (int8_t)lrintf(s_out);
-    output->left_comp  = (int8_t)lrintf(-s_out);
+    offset = fmaxf(-margin, fminf(margin, offset));
+    out->raw_out = offset;
+    out->roll_angle = filtered;
+    out->right_comp = (int8_t)lrintf(offset);
+    out->left_comp = -out->right_comp;
 }
