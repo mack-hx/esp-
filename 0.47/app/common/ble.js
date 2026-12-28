@@ -87,11 +87,14 @@ async function ensureAdapter() {
   hooksInstalled = true
   uni.onBLEConnectionStateChange(res => {
     const w = whichOf(res.deviceId)
-    if (w && !res.connected && links[w].connected) setConnected(w, false)
+    if (w && !res.connected) {
+      links[w].session = null
+      if (links[w].connected) setConnected(w, false)
+    }
   })
   uni.onBLECharacteristicValueChange(res => {
     const w = whichOf(res.deviceId)
-    if (!w) return
+    if (!w || !links[w].session || (res.characteristicId && res.characteristicId.toUpperCase() !== CHAR_ID)) return
     const s = buf2str(res.value)
     const l = links[w]
     if (s.startsWith('A:')) l.rx = ''                 /* 新应答开头 */
@@ -111,7 +114,10 @@ async function ensureAdapter() {
       }
     } else if (s.startsWith('P:')) {
       const v = Number(s.slice(2))
-      if (!isNaN(v)) pitchListeners.forEach(cb => cb(w, v))
+      if (s.length > 2 && Number.isFinite(v)) {
+        l.session.pitch = true
+        pitchListeners.forEach(cb => cb(w, v))
+      }
     }
   })
 }
@@ -130,7 +136,7 @@ export function getSavedIds() {
 export async function scan(onFound, ms = 6000) {
   await ensureAdapter()
   const seen = new Set()
-  uni.onBluetoothDeviceFound(res => {
+  const found = res => {
     (res.devices || []).forEach(d => {
       const name = d.localName || d.name || ''
       const which = BLE_NAMES[name]
@@ -138,10 +144,15 @@ export async function scan(onFound, ms = 6000) {
       seen.add(d.deviceId)
       onFound({ deviceId: d.deviceId, name, which, RSSI: d.RSSI })
     })
-  })
-  await call('startBluetoothDevicesDiscovery', { allowDuplicatesKey: false })
-  await new Promise(r => setTimeout(r, ms))
-  await call('stopBluetoothDevicesDiscovery').catch(() => {})
+  }
+  uni.onBluetoothDeviceFound(found)
+  try {
+    await call('startBluetoothDevicesDiscovery', { allowDuplicatesKey: false }, 5000)
+    await sleep(ms)
+  } finally {
+    if (uni.offBluetoothDeviceFound) uni.offBluetoothDeviceFound(found)
+    await call('stopBluetoothDevicesDiscovery', {}, 2000).catch(() => {})
+  }
 }
 
 /**
@@ -150,39 +161,73 @@ export async function scan(onFound, ms = 6000) {
  * @param deviceId 扫描得到的设备 ID
  */
 export async function connect(which, deviceId) {
-  await ensureAdapter()
-  await call('stopBluetoothDevicesDiscovery', {}, 3000).catch(() => {})
-  if (links[which].connected) await disconnect(which)
-  links[which].deviceId = deviceId
-  await call('createBLEConnection', { deviceId, timeout: 8000 }, 10000)
+  const l = links[which]
+  if (l.busy) throw new Error('正在连接，请稍候')
+  if (l.connected && l.deviceId === deviceId) return
+  l.busy = true
   try {
-    /* Android 要先拿到服务/特征列表才能读写; 刚连上时服务列表可能为空, 重试 */
-    let found = false
-    for (let i = 0; i < 6 && !found; i++) {
-      await sleep(i ? 500 : 300)
-      const r = await call('getBLEDeviceServices', { deviceId }, 5000)
-      found = (r.services || []).some(s => s.uuid.toUpperCase() === SERVICE_ID)
+    await ensureAdapter()
+    await call('stopBluetoothDevicesDiscovery', {}, 2000).catch(() => {})
+    if (l.deviceId) await disconnect(which)
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const session = { pitch: false }
+      l.deviceId = deviceId
+      l.session = session
+      const check = () => {
+        if (l.session !== session) throw new Error('蓝牙连接中断')
+      }
+      try {
+        await call('createBLEConnection', { deviceId, timeout: 8000 }, 10000)
+        let service = false
+        for (let i = 0; i < 5; i++) {
+          await sleep(i ? 450 : 300)
+          check()
+          const r = await call('getBLEDeviceServices', { deviceId }, 4000)
+          if ((r.services || []).some(s => s.uuid.toUpperCase() === SERVICE_ID)) {
+            service = true
+            break
+          }
+        }
+        if (!service) throw new Error('车端没有 FFE0 服务')
+        check()
+        const opts = { deviceId, serviceId: SERVICE_ID }
+        const r = await call('getBLEDeviceCharacteristics', opts, 4000)
+        if (!(r.characteristics || []).some(c => c.uuid.toUpperCase() === CHAR_ID)) {
+          throw new Error('车端没有 FFE1 特征')
+        }
+        check()
+        await call('notifyBLECharacteristicValueChange', {
+          ...opts, characteristicId: CHAR_ID, state: true
+        }, 4000)
+        for (let i = 0; i < 30 && !session.pitch; i++) {
+          check()
+          await sleep(50)
+        }
+        check()
+        if (!session.pitch) throw new Error('未收到车端俯仰数据')
+      } catch (e) {
+        await disconnect(which)
+        if (attempt) throw e
+        await sleep(800)
+        continue
+      }
+      setConnected(which, true)
+      try { uni.setStorageSync(STORE_KEY, { ...getSavedIds(), [which]: deviceId }) } catch {}
+      return
     }
-    if (!found) throw new Error('车端没有 FFE0 服务')
-    await call('getBLEDeviceCharacteristics', { deviceId, serviceId: SERVICE_ID }, 5000)
-    await call('notifyBLECharacteristicValueChange', {
-      deviceId, serviceId: SERVICE_ID, characteristicId: CHAR_ID, state: true
-    }, 5000)
-  } catch (e) {
-    await call('closeBLEConnection', { deviceId }).catch(() => {})
-    throw e
+  } finally {
+    l.busy = false
   }
-  const ids = getSavedIds()
-  ids[which] = deviceId
-  uni.setStorageSync(STORE_KEY, ids)
-  setConnected(which, true)
 }
 
-/** @brief 断开一辆车 */
+/** @brief 先撤销会话，防止队列中的旧指令写到新连接 */
 export async function disconnect(which) {
   const l = links[which]
-  if (l.deviceId) await call('closeBLEConnection', { deviceId: l.deviceId }, 3000).catch(() => {})
+  const deviceId = l.deviceId
+  l.deviceId = ''
+  l.session = null
   if (l.connected) setConnected(which, false)
+  if (deviceId) await call('closeBLEConnection', { deviceId }, 2500).catch(() => {})
 }
 
 /** 连接断开时清掉未完成的请求 */
@@ -209,12 +254,16 @@ export function isConnected(which) {
  */
 export function send(which, text) {
   const l = links[which]
+  const session = l.session
   const parts = []
   for (let i = 0; i < text.length; i += BLE_CHUNK) parts.push(text.slice(i, i + BLE_CHUNK))
-  const job = parts.reduce((p, part) => p.then(() => call('writeBLECharacteristicValue', {
-    deviceId: l.deviceId, serviceId: SERVICE_ID, characteristicId: CHAR_ID,
-    value: str2buf(part), writeType: 'writeNoResponse'
-  })), l.chain)
+  const job = parts.reduce((p, part) => p.then(() => {
+    if (!l.connected || l.session !== session) throw new Error('蓝牙会话已结束')
+    return call('writeBLECharacteristicValue', {
+      deviceId: l.deviceId, serviceId: SERVICE_ID, characteristicId: CHAR_ID,
+      value: str2buf(part), writeType: 'writeNoResponse'
+    }, 1500)
+  }), l.chain)
   l.chain = job.catch(() => {})
   return job
 }
@@ -242,7 +291,9 @@ export function onPitch(cb) {
  */
 export function request(which, name, input = '', ms = 6000) {
   const l = links[which]
+  const session = l.session
   const run = () => new Promise((resolve, reject) => {
+    if (!l.connected || l.session !== session) return reject(new Error('蓝牙会话已结束'))
     const timer = setTimeout(() => {
       if (l.pending && l.pending.name === name) { l.pending = null; l.rx = '' }
       reject(new Error('车端无应答: ' + name))

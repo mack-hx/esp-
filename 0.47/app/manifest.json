@@ -2,8 +2,8 @@
     "name" : "esp_balance_robot",
     "appid" : "__UNI__2A7CBA0",
     "description" : "ESP32-S3R8N8 平衡轮腿机械狗 配套 App",
-    "versionName" : "0.47.0",
-    "versionCode" : "156",
+    "versionName" : "0.47.2",
+    "versionCode" : "158",
     "transformPx" : false,
     "app-plus" : {
         "usingComponents" : true,

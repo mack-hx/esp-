@@ -68,6 +68,10 @@ class Controller {
     this.target = 'main'
     /** 上次通过 OneNet 发移动指令的时刻 (毫秒) */
     this._netMoveAt = 0
+    // 连接切换时终止按住补发，避免经另一条链路继续移动。
+    ble.onBleState(which => {
+      if (this.timer && this._devices().includes(which)) this.stopMove()
+    })
   }
 
   /**

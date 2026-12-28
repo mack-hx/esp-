@@ -14,12 +14,12 @@
         <text class="value" :class="ble[w] ? 'ble-on' : ''">{{ ble[w] ? '已连接' : '未连接' }}</text>
         <button v-if="ble[w]" class="btn-mini" @click="onBleDisconnect(w)">断开</button>
       </view>
-      <button class="btn btn-primary" :loading="scanning" :disabled="scanning" @click="onBleScan">
+      <button class="btn btn-primary" :loading="scanning" :disabled="scanning || !!linking" @click="onBleScan">
         {{ scanning ? '扫描中...' : '扫描小车' }}
       </button>
       <view v-for="d in found" :key="d.deviceId" class="row">
         <text class="label">{{ d.which === 'main' ? '主车' : '副车' }} {{ d.name }} ({{ d.RSSI }}dBm)</text>
-        <button class="btn-mini" :disabled="linking === d.deviceId" @click="onBleConnect(d)">
+        <button class="btn-mini" :disabled="!!linking" @click="onBleConnect(d)">
           {{ linking === d.deviceId ? '连接中' : '连接' }}
         </button>
       </view>
