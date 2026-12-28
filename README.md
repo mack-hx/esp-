@@ -2,7 +2,7 @@
 
 一台用 ESP32-S3 做的双轮自平衡机器人：两条"腿"的长度由舵机调节，可以蹲下、起立、跟着节拍跳舞；主车和副车能各自运行，也能磁吸对接合成一台车。整个工程从底层驱动、控制算法、LCD 界面到手机 App 都是自己写的，可直接编译烧录复现。
 
-> 状态：v0.43 已发布（编译 / 离线测试通过），**最新控制参数仍在真机调试中**，欢迎参考思路，但不要指望开箱即稳。
+> 状态：[v0.47 已封存](https://github.com/mack-hx/esp-/releases/tag/v0.47)，当前开发目录为 `0.48/`（主车编译和离线测试通过），**最新控制参数仍在真机调试中**，欢迎参考思路，但不要指望开箱即稳。
 
 ---
 
@@ -72,7 +72,7 @@
 ## 软件架构
 
 ```
-0.44/
+0.48/
 ├── main_car/                 # 主车固件 (ESP-IDF + PlatformIO)
 │   ├── main/                 # 入口、任务创建
 │   ├── hardware/             # 外设驱动，每外设一个子文件夹
@@ -117,27 +117,25 @@
 ### 2. 编译与烧录
 
 ```bash
-cd 0.44/main_car
-pio run                  # 编译
-pio run --target upload  # 烧录
-pio device monitor       # 串口查看日志
+bash scripts/r5_board.sh build
+bash scripts/r5_board.sh --help
 ```
 
-> 改了 `version.txt` 之后必须 `pio run -t fullclean` 再编译，否则固件里还是旧版本字符串。
+主车只按冻结镜像分块写入 0x20000 应用分区。默认上传偏移可能覆盖 NVS，请勿直接使用 `pio upload`。副车缺少 magnet 等依赖，暂不能独立构建。
 
 ### 3. 离线测试
 
 不需要硬件，PC 上直接跑控制逻辑和参数表校验：
 
 ```bash
-scripts/run_tests.sh 0.44        # 全部离线测试
-scripts/check_param_sync.py 0.44 # 车端与 App 参数表逐项比对
+scripts/run_tests.sh 0.48        # 全部离线测试
+scripts/check_param_sync.py 0.48 # 车端与 App 参数表逐项比对
 ```
 
 ### 4. App
 
 ```bash
-# 方式一：HBuilderX 打开 0.44/app → 运行到手机 → Android
+# 方式一：HBuilderX 打开 0.48/app → 运行到手机 → Android
 # 方式二：打包 H5 后浏览器访问
 ```
 
@@ -167,7 +165,7 @@ App 首次启动需要在连接页填写 OneNET 三元组（产品 ID / 设备�
 
 非零移动指令 600 ms 未刷新或蓝牙断开时自动归零。
 
-**OneNET 物模型**：属性（pitch、roll、轮速、位置、状态、连接信息等）由车端上报；期望值（参数、指令）由平台下发；`call-service` 触发急停、配平、姿态等动作。从建产品到 MQTT 报文格式的完整说明见 `0.44/docs/onenet_mqtt_guide.md`。
+**OneNET 物模型**：属性（pitch、roll、轮速、位置、状态、连接信息等）由车端上报；期望值（参数、指令）由平台下发；`call-service` 触发急停、配平、姿态等动作。从建产品到 MQTT 报文格式的完整说明见 `0.48/docs/onenet_mqtt_guide.md`。
 
 ## 调试工具
 
@@ -184,6 +182,8 @@ App 首次启动需要在连接页填写 OneNET 三元组（产品 ID / 设备�
 
 | 版本 | 内容 |
 | --- | --- |
+| v0.48 | 当前开发版，继承 0.47，统一版本标识和工具入口 |
+| v0.47 | 位置保持、单边坡补偿、抖动处理、蓝牙重连及 OneNET 鉴权 |
 | v0.43 | 姿态控制（App 蹲下 / 起立 / 跳舞）、横滚补偿、状态灯自动配色、LCD 显示 Roll |
 | v0.42 | 站立晃动、蓝牙连接、LCD 刷新三个问题联动修复 |
 | v0.41 | 双车对接、BLE 直控、状态页双车显示 |

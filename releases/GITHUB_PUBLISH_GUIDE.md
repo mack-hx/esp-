@@ -11,10 +11,9 @@
 
 ## 当前状态
 
-- ✅ 代码已提交到本地 git 并推送到 GitHub
-- ✅ GitHub 上共 20 个 release（v0.1.0 ~ v1.5、v0.17、v0.2、v0.21、v0.22、v0.30、v0.40 ~ v0.46；v1.6 只有 tag 没有 release）
-- ✅ 本地只保留 `0.46/`（参考）和 `0.47/`（当前开发），0.44/0.45 已从本地删除，源码在 git tag 里
-- ✅ `releases/` 里只放最新两版的源码包（`esp_balance_robot-0.45.tar.gz`、`esp_balance_robot-0.46.tar.gz`），0.43/0.44 的旧包已删（GitHub release 附件里都有）
+- 最新发布为 [v0.47](https://github.com/mack-hx/esp-/releases/tag/v0.47)，保留原有标签和附件。
+- 项目内保留 `0.47/` 供回滚，`0.48/` 是唯一开发目录。
+- `releases/` 保留 0.46 和 0.47 两个源码包。设备凭据、签名和原始实测数据不得打包。
 
 ## 推送到 GitHub
 
@@ -75,6 +74,7 @@ gh release create v0.3 \
 
 | Tag | 说明 | 附件 |
 |-----|------|------|
+| v0.47 | 位置保持、单边坡补偿、抖动处理与通信调试 | esp_balance_robot-0.47.tar.gz |
 | v0.46 | 代码清理版 + 平衡环整定（去陀螺陷波、kd 0.9、蹲姿 P/D 分路） | esp_balance_robot-0.46.tar.gz |
 | v0.45 | 功能完整版（WiFi + MQTT 运行时化、双车工程） | esp_balance_robot-0.45.tar.gz |
 | v0.41 | 双车工程 (main_car/sub_car) + 蓝牙直控 + App 双车状态页 | esp_balance_robot-0.41.tar.gz |
