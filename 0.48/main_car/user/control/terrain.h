@@ -53,17 +53,36 @@ static inline float terrain_pitch_limit(float pitch, float terrain, float error,
     return fminf(cap, fmaxf(-cap,pitch));
 }
 
-/* 平地直行双轮同步超速时，保留反向倾角余量。转弯、侧倾或轮差大时仍用原限幅。 */
+/* 平地同步轮速保留减速与纠向余量，转弯、侧倾或轮差大时仍用原限幅。 */
 static inline float terrain_brake_limit(float pitch, float terrain, float error, float walk,
                                         float speed, float target, float diff, float turn, float roll)
 {
     float limited = terrain_pitch_limit(pitch, terrain, error, walk);
-    if (pitch * speed <= 0.f || turn != 0.f) return limited;
+    if (turn != 0.f) return limited;
     float excess = fabsf(speed) - fmaxf(0.f, copysignf(1.f,speed)*target);
     float sync = fminf(1.f, fmaxf(0.f, (24.f-fabsf(diff))/14.f));
     float level = fminf(1.f, fmaxf(0.f, (6.f-fabsf(roll))/3.f));
     float k = fminf(1.f, fmaxf(0.f, (excess-25.f)/40.f));
-    float cap = 1.f + 3.f*k*sync*level;
+    /* 指令与实际相反或尚未起步时，轮速误差不能独自压低纠向倾角。 */
+    float drive = pitch*target < 0.f ? fminf(1.f, fabsf(target)/24.f) : 0.f;
+    float brake = pitch*speed > 0.f ? k : 0.f;
+    float cap = 1.f + fmaxf(3.f*brake, 2.5f*drive)*sync*level;
     return copysignf(fmaxf(fabsf(limited), fminf(cap, fabsf(pitch))), pitch);
+}
+
+/* 直行四档上限为 24、36、48、60 rpm，保留更小的用户设定。 */
+static inline float terrain_cruise(float rpm, int level)
+{
+    return fminf(rpm, 12.f + .6f*level);
+}
+
+/* 仅在指令交接窗口限制外环设定点变化，内环和最终安全限幅保持实时。 */
+static inline float terrain_handoff(float old, float next, float dt, float remaining,
+                                    float pitch, float gyro, float speed)
+{
+    if (remaining <= 0.f || fabsf(pitch)>=5.f || fabsf(gyro)>=55.f ||
+        (fabsf(speed)>105.f && next*speed>0.f)) return next;
+    float step = 35.f*dt;
+    return old + fminf(step, fmaxf(-step, next-old));
 }
 #endif

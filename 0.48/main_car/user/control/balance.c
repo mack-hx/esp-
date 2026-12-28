@@ -90,6 +90,7 @@ static bool  s_yaw_lpf_primed = false;
 static float s_trim_comp = 0.0f;
 static float s_terrain;
 static float s_speed_error_weight;
+static float s_last_command, s_handoff_left;
 static uint8_t s_left_pwm, s_right_pwm;
 
 /* 位置环的轮速阻尼项 (%), 直接叠加在平衡环输出上 (不随蹲姿缩放) */
@@ -236,6 +237,7 @@ static void balance_reset_pid(void)
     s_tgt_avg  = 0.0f;
     s_tgt_diff = 0.0f;
     s_speed_error_weight = 0.f;
+    s_last_command = s_handoff_left = 0.f;
     s_hold = (hold_state_t){0};
     s_yaw_lpf_primed = false;
 }
@@ -560,8 +562,8 @@ static void balance_move_targets(bal_move_t dir, int8_t level,
     float diff = 0.0f;
 
     switch (dir) {
-        case BAL_MOVE_FWD:   avg  =  rpm; break;
-        case BAL_MOVE_BACK:  avg  = -rpm; break;
+        case BAL_MOVE_FWD:   avg  =  terrain_cruise(rpm,level); break;
+        case BAL_MOVE_BACK:  avg  = -terrain_cruise(rpm,level); break;
         case BAL_MOVE_LEFT:  diff =  2.0f * rpm; break;
         case BAL_MOVE_RIGHT: diff = -2.0f * rpm; break;
         default: break;
@@ -594,10 +596,15 @@ static void balance_update_target(float dt)
     }
 
     float standing = fminf(1.f, fmaxf(0.f, (70.f - servo_get_angle(SERVO_1)) / 30.f));
-    float step_up = (BAL_SPD_RAMP_UP - 50.f * standing) * dt;
+    if (cmd_avg != s_last_command) {
+        speed_pid_reset();
+        s_last_command = cmd_avg;
+        s_handoff_left = .18f;
+    }
+    float step_up = (BAL_SPD_RAMP_UP - 10.f * standing) * dt;
     float step_down = BAL_SPD_RAMP_DOWN * dt;
     s_tgt_avg  = terrain_ramp(s_tgt_avg,  cmd_avg,  step_up, step_down);
-    s_tgt_diff = terrain_ramp(s_tgt_diff, cmd_diff, step_up, step_down);
+    s_tgt_diff = terrain_ramp(s_tgt_diff, cmd_diff, (150.f-50.f*standing)*dt, step_down);
 
     /* --- 锚点位置: 非平衡态或目标轮速非 0 时跟随当前位置, 否则冻结 --- */
     s_pos_target_cm = hold_anchor(s_pos_target_cm, odom_get_position_cm(), s_tgt_avg,
@@ -699,6 +706,9 @@ static void balance_control_step(float dt)
     if (target_pitch >  pitch_cap) target_pitch =  pitch_cap;
     if (target_pitch < -pitch_cap) target_pitch = -pitch_cap;
 
+    target_pitch = terrain_handoff(s_data.target_pitch, target_pitch, dt, s_handoff_left,
+                                   s_data.pitch, s_data.gyro, s_speed_fwd);
+    s_handoff_left = fmaxf(0.f, s_handoff_left-dt);
     s_data.target_pitch = terrain_brake_limit(target_pitch, s_terrain, s_speed_error_weight, w,
         s_speed_fwd, s_tgt_avg, s_diff_fwd, s_tgt_diff, s_roll_fresh ? servo_get_roll_angle() : 6.f);
 
@@ -1165,11 +1175,8 @@ esp_err_t balance_set_move(bal_move_t dir, int8_t level_pct)
         return ESP_OK;
     }
 
-    /* 指令变了才清速度环/差速环的积分:
-     * 积分是"上一个指令"攒的, 换了方向还留着 → 一按就猛冲一下。
-     * (App 每秒会补发一次同样的指令, 指令没变时不能清) */
+    /* 速度积分由控制周期与斜坡切换同步复位。 */
     if (s_move_dir != dir || s_move_level != lvl) {
-        speed_pid_reset();
         steer_pid_reset();
     }
 
@@ -1194,9 +1201,6 @@ void balance_clear_move(void)
     s_move_dir   = BAL_MOVE_STOP;
     s_move_level = 0;
 
-    /* 目标轮速由控制任务按斜坡退到 0 (车自然减速站稳),
-     * 这里只清速度环/差速环的积分, 免得积分残留让车继续歪着走 */
-    speed_pid_reset();
     steer_pid_reset();
 
     /* 平衡没开就直接刹车; 开了则交给平衡环接管 */

@@ -35,7 +35,7 @@ void speed_pid_load_params(void)
     /* ⚠ 只改系数, 不清积分 (每周期都调, 用 pid_config 会让积分永远为 0) */
     pid_set_gains(&s_pid,
                   kp_eff, ki_eff, kd_eff,
-                  pid_i_max(ki_eff, walk_max),
+                  pid_i_max(ki_eff, fminf(walk_max, 1.5f)), /* 积分倾角上限 */
                   walk_max);        /* 输出 = 目标倾角 (°) */
 }
 

@@ -7,6 +7,18 @@ int main(void)
 {
     for(int side=-1;side<=1;side+=2){
         hold_state_t s={0};
+        assert(terrain_cruise(72,60)==48 && terrain_cruise(18,20)==18);
+        assert(terrain_cruise(96,80)==60 && terrain_cruise(48,40)==36);
+        float step=terrain_handoff(side*2.27f,-side*.95f,.01f,.18f,3,1,-22);
+        assert(fabsf(step-side*1.92f)<.001f);
+        assert(terrain_handoff(0,4,.01f,.18f,6,0,0)==4);
+        assert(terrain_handoff(0,4,.01f,.18f,0,60,0)==4);
+        assert(terrain_handoff(0,4,.01f,.18f,0,0,120)==4);
+        assert(terrain_handoff(0,4,.01f,0,0,0,0)==4);
+        assert(terrain_brake_limit(side*6,0,1,1,side*15,-side*48,0,0,0)==side*3.5f);
+        assert(terrain_brake_limit(side*6,0,1,1,0,-side*48,0,0,0)==side*3.5f);
+        assert(terrain_brake_limit(side*6,0,1,1,0,-side*48,25,0,0)==side);
+        assert(terrain_brake_limit(side*6,0,1,1,0,-side*48,0,0,7)==side);
         float anchor=3.f;
         for(int i=0;i<500;i++) {
             anchor=hold_anchor(anchor,side*i*.1f,0,true);
