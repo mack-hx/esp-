@@ -1,0 +1,350 @@
+--- a/0.47/main_car/user/control/balance.c
++++ b/0.47/main_car/user/control/balance.c
+@@ -6,6 +6,8 @@
+ 
+ #include "balance.h"
+ #include "terrain.h"
++#include "hold_control.h"
++#include "gravity_rates.h"
+ #include "esp_timer.h"
+ #include "param.h"
+ #include "speed_pid.h"
+@@ -68,6 +70,7 @@
+ static bool  s_lpf_primed = false;
+ 
+ /* 航向角速度 (°/s, 左转为正) 与其低通状态 */
++static hold_state_t s_hold;
+ static float s_yaw_rate = 0.0f;
+ static float s_yaw_lpf = 0.0f;
+ static bool  s_yaw_lpf_primed = false;
+@@ -233,6 +236,8 @@
+     s_tgt_avg  = 0.0f;
+     s_tgt_diff = 0.0f;
+     s_speed_error_weight = 0.f;
++    s_hold = (hold_state_t){0};
++    s_yaw_lpf_primed = false;
+ }
+ 
+ /**
+@@ -308,12 +313,8 @@
+             s_data.pitch     = s_pitch_corr - s_pitch_zero;
+             s_data.trim_comp = comp;
+ 
+-            /* 俯仰方向角速度: 取 MPU 的 X 轴 (车体俯仰的旋转轴),
+-             * 乘 GYRO_PITCH_SIGN 修正装配方向。详见 mpu9250.c 的
+-             * mpu9250_fuse_euler 注释, 以及 balance.h 顶部的方向常量说明。
+-             * ⚠ 本工程符号: 前倾 (车头往下) 时 pitch 与角速度**都是负数**,
+-             *   实测前倾时 gyro 与 pitch 同号, 所以 GYRO_PITCH_SIGN 取 +1。 */
+-            float rate = gyro.x * GYRO_PITCH_SIGN;
++            gravity_rates_t rates = gravity_rates(euler.pitch, euler.roll, gyro.x, gyro.y, gyro.z);
++            float rate = rates.pitch * GYRO_PITCH_SIGN;
+ 
+             /* 一阶低通滤高频噪声。系数越小越平滑但延迟越大,
+              * 延迟大了阻尼会变弱 —— 这是个权衡, gyro_lpf 滑块就是调它 */
+@@ -328,15 +329,12 @@
+              * 详见文件顶部"陀螺滤波"的说明。高频增益由 lqr_kd 本身限制 */
+             s_data.gyro = s_gyro_lpf;
+ 
+-            /* 航向角速度: 车体绕竖直轴转动 = 绕 MPU 的 **Y 轴** (见 mpu9250.c
+-             * 的姿态积分: yaw 用 gyro.y, roll 用 gyro.z, pitch 用 gyro.x)。
+-             * gyro.z 是横滚角速度, 不能用作航向。 */
+-            float yaw_rate = gyro.y * GYRO_YAW_SIGN;
++            float yaw_rate = rates.yaw * GYRO_YAW_SIGN;
+             if (!s_yaw_lpf_primed) {
+                 s_yaw_lpf = yaw_rate;
+                 s_yaw_lpf_primed = true;
+             } else {
+-                s_yaw_lpf += a * (yaw_rate - s_yaw_lpf);
++                s_yaw_lpf += dt / (.045f + dt) * (yaw_rate - s_yaw_lpf);
+             }
+             s_yaw_rate = s_yaw_lpf;
+             
+@@ -602,9 +600,8 @@
+     s_tgt_diff = terrain_ramp(s_tgt_diff, cmd_diff, step_up, step_down);
+ 
+     /* --- 锚点位置: 非平衡态或目标轮速非 0 时跟随当前位置, 否则冻结 --- */
+-    if (s_state != BAL_STATE_BALANCING || s_tgt_avg != 0.0f) {
+-        s_pos_target_cm = odom_get_position_cm();
+-    }
++    s_pos_target_cm = hold_anchor(s_pos_target_cm, odom_get_position_cm(), s_tgt_avg,
++                                  s_state == BAL_STATE_BALANCING);
+ }
+ 
+ /**
+@@ -623,15 +620,14 @@
+         return 0.0f;
+     }
+ 
+-    /* 单边抬放时，轮子空转的里程不能作为平地回位目标。 */
+-    if (s_terrain > 0.f) {
+-        float delta = s_pos_target_cm - cur;
+-        float excess = delta - fminf(1.5f, fmaxf(-1.5f, delta));
+-        s_pos_target_cm -= excess * s_terrain * dt / (.08f + dt);
+-    }
+-    float err  = s_pos_target_cm - cur;
+-    float vel  = odom_get_velocity_cmps();
++    float err = s_pos_target_cm - cur;
++    float vel = odom_get_velocity_cmps();
++    int pose = servo_get_angle(SERVO_1);
+     float lean = lqr_pos_lean(err, vel) + lqr_pos_integral(dt, err, vel);
++    float low = fmaxf(0.f, 1.f - fabsf(vel)/LQR_VEL_HI);
++    lean -= .03f * vel * low;
++    lean += hold_trim(&s_hold,dt,err,vel,s_data.gyro,servo_get_roll_angle(),pose,
++                      s_tgt_avg == 0.f && s_tgt_diff == 0.f && s_roll_fresh);
+     s_data.pos_out = terrain_lean(fminf(fmaxf(lean, -LQR_LEAN_MAX), LQR_LEAN_MAX), s_terrain);
+     return s_data.pos_out;
+ }
+@@ -665,7 +661,6 @@
+     float mismatch = terrain_speed_error(s_speed_fwd, s_diff_fwd, s_tgt_avg, s_tgt_diff);
+     s_speed_error_weight = terrain_follow_error(s_speed_error_weight, mismatch, dt);
+     if (s_speed_error_weight > .9f) {
+-        s_pos_target_cm = odom_get_position_cm();
+         speed_pid_reset();
+     }
+     float pos_lean = balance_update_position(dt);
+@@ -675,7 +670,7 @@
+     w = w * w * (3.0f - 2.0f * w);
+     float spd_pitch = 0.0f;
+     if (w > 0.0f) {
+-        spd_pitch = speed_pid_update(dt, s_speed_fwd, s_tgt_avg);
++        spd_pitch = speed_pid_update(dt, s_speed_fwd, s_tgt_avg) - s_hold.bias;
+     } else {
+         speed_pid_reset();
+     }
+@@ -704,17 +699,11 @@
+ 
+     s_data.target_pitch = terrain_pitch_limit(target_pitch, s_terrain, s_speed_error_weight, w);
+ 
+-    /* --- 差速环 (转向): 左−右 轮速差 → 两轮输出的差 ---
+-     * 转向时两轮反向转 (原地转), 平均轮速保持 0, 平衡环照常扶住车身。
+-     * 偏航阻尼: 车头被带偏时用轮速差拉回。死区避开编码器/陀螺噪声,
+-     * 限幅避免单侧轮悬空打滑时空转的那条腿被越拱越快。 */
+-    float yaw_tgt = s_tgt_diff;
+-    if (fabsf(s_yaw_rate) > YAW_DAMP_MIN_RATE) {
+-        float damp = YAW_DAMP_K * s_yaw_rate;
+-        if (damp >  YAW_DAMP_MAX_RPM) damp =  YAW_DAMP_MAX_RPM;
+-        if (damp < -YAW_DAMP_MAX_RPM) damp = -YAW_DAMP_MAX_RPM;
+-        yaw_tgt -= damp;
+-    }
++    bool straight = s_state == BAL_STATE_BALANCING && s_roll_fresh &&
++                    fabsf(s_tgt_diff) < .01f && fabsf(s_data.gyro) < 45.f &&
++                    fabsf(servo_get_roll_angle()) < 28.f && s_speed_error_weight < .8f &&
++                    (fabsf(s_tgt_avg) > 1.f || fabsf(s_speed_fwd) > 4.f);
++    float yaw_tgt = s_tgt_diff + hold_steer(&s_hold,s_yaw_rate,dt,straight);
+     float yaw = steer_pid_update(dt, s_diff_fwd, yaw_tgt);
+     s_data.yaw_out = yaw;
+ 
+@@ -748,6 +737,10 @@
+     if (out_b >  out_lim) out_b =  out_lim;
+     if (out_b < -out_lim) out_b = -out_lim;
+ 
++    /* 每轮独立计算超速；反向制动和主动转向的目标差速保留。 */
++    float side_a = BAL_MOTOR_A_IS_LEFT ? .5f : -.5f;
++    out_a = hold_drive(out_a, s_speed_fwd + side_a*s_diff_fwd, s_tgt_avg + side_a*s_tgt_diff);
++    out_b = hold_drive(out_b, s_speed_fwd - side_a*s_diff_fwd, s_tgt_avg - side_a*s_tgt_diff);
+     s_data.motor_a = (int8_t)out_a;
+     s_data.motor_b = (int8_t)out_b;
+ 
+--- a/0.47/main_car/user/control/balance.h
++++ b/0.47/main_car/user/control/balance.h
+@@ -67,13 +67,8 @@
+ #define BAL_MOTOR_SIGN         (+1.0f)
+ #define GYRO_PITCH_SIGN        (+1.0f)  /* 角速度与 pitch 同号 (前倾为负) */
+ 
+-/* 偏航阻尼: 航向角速度反馈进差速环, 车头被带偏时用轮速差把它拉回来
+- * GYRO_YAW_SIGN: 陀螺 Z 轴 → 左转为正的符号 (装配方向反了改 -1)
+- * YAW_DAMP_K:    (°/s) → 目标轮速差 (rpm), 0 = 关闭 */
+-#define GYRO_YAW_SIGN          (+1.0f)
+-#define YAW_DAMP_K             0.0f   /* 0.43 没有偏航阻尼, 先关掉 */
+-#define YAW_DAMP_MIN_RATE      10.0f  /* °/s 低于此角速度不改目标差速 (噪声/抖动不参与) */
+-#define YAW_DAMP_MAX_RPM       4.0f   /* rpm 阻尼项对目标差速的最大修正 (防单侧悬空打滑时越拱越快) */
++/* 航向取陀螺在竖直方向的投影，左转为正。 */
++#define GYRO_YAW_SIGN (+1.0f)
+ 
+ /* ========== 坡度前馈 ==========
+  * 低通后的车身倾角 ≈ 坡上必须常驻的倾角。行走时按比例补进倾角目标:
+--- a/0.47/main_car/user/control/balance_math.h
++++ b/0.47/main_car/user/control/balance_math.h
+@@ -86,11 +86,11 @@
+     return 1.0f - t * (1.0f - crouch_k);
+ }
+ 
+-/* 40° 站姿 P×0.95、D×8/9，至 70° 线性恢复原倍率。 */
++/* 40° 站姿 P×0.90、D×7/9，至 70° 线性恢复原倍率。 */
+ static inline float balance_drive_gain(float ang, float crouch_k)
+ {
+     float stand = (ang <= 40.f) ? 1.f : (ang >= 70.f ? 0.f : (70.f - ang) / 30.f);
+-    float reduction = crouch_k == BAL_GAIN_CROUCH_KD ? 1.f / 9.f : 0.05f;
++    float reduction = crouch_k == BAL_GAIN_CROUCH_KD ? 2.f / 9.f : 0.10f;
+     return balance_posture_gain_at(ang, crouch_k) * (1.f - stand * reduction);
+ }
+ 
+--- /dev/null
++++ b/0.47/main_car/user/control/hold_control.h
+@@ -0,0 +1,62 @@
++#ifndef HOLD_CONTROL_H
++#define HOLD_CONTROL_H
++#include <stdbool.h>
++#include <math.h>
++
++typedef struct {
++    float bias, quiet, heading;
++    int pose;
++} hold_state_t;
++
++/* 锚点只在非平衡或有行驶目标时跟随。 */
++static inline float hold_anchor(float anchor, float position, float target, bool active)
++{
++    return (!active || target != 0.f) ? position : anchor;
++}
++
++/* 静止时慢速估计支撑偏差。换姿、重新行驶时释放，不写入标定表。 */
++static inline float hold_trim(hold_state_t *s, float dt, float err, float speed,
++                              float gyro, float roll, int pose, bool parked)
++{
++    if (s->pose != pose) {
++        s->pose = pose;
++        s->bias = s->quiet = 0.f;
++        return 0.f;
++    }
++    if (!parked) {
++        s->quiet = 0.f;
++        s->bias *= .35f/(.35f+dt);
++        return s->bias;
++    }
++    bool quiet = fabsf(speed)<2.5f && fabsf(gyro)<15.f && fabsf(roll)<3.f;
++    s->quiet = quiet ? fminf(.4f,s->quiet+dt) : 0.f;
++    float threshold = pose < 70 ? .5f : 1.5f;
++    if (s->quiet >= .4f && fabsf(err)>threshold) {
++        float rate = fminf(.28f,fmaxf(-.28f,.065f*err));
++        s->bias = fminf(1.65f,fmaxf(-1.65f,s->bias+dt*rate));
++    }
++    if (fabsf(roll)>4.f) s->bias *= .6f/(.6f+dt);
++    return s->bias;
++}
++
++/* 左转为正，左轮加速产生右转。转弯和静止时不累计航向。 */
++static inline float hold_steer(hold_state_t *s, float rate, float dt, bool straight)
++{
++    if (!straight || !isfinite(rate)) {
++        s->heading = 0.f;
++        return 0.f;
++    }
++    if (fabsf(rate)<1.5f) rate=0.f;
++    s->heading = fminf(10.f,fmaxf(-10.f,(s->heading + dt*rate)*1.5f/(1.5f+dt)));
++    return fminf(12.f,fmaxf(-12.f,.18f*rate + .7f*s->heading));
++}
++
++/* 同向超速时平滑减少继续加速的扭矩，反向制动不衰减。 */
++static inline float hold_drive(float out, float speed, float target)
++{
++    if (out*speed >= 0.f) return out;
++    float excess = fabsf(speed) - fmaxf(0.f,copysignf(1.f,speed)*target);
++    float x=fminf(1.f,fmaxf(0.f,(excess-35.f)/80.f));
++    return out*(1.f-.65f*x*x*(3.f-2.f*x));
++}
++#endif
+--- a/0.47/main_car/hardware/mpu9250/mpu9250.c
++++ b/0.47/main_car/hardware/mpu9250/mpu9250.c
+@@ -4,6 +4,7 @@
+  */
+ 
+ #include "mpu9250.h"
++#include "gravity_rates.h"
+ #include "esp_log.h"
+ #include "esp_timer.h"
+ #include "freertos/FreeRTOS.h"
+@@ -901,17 +902,11 @@
+     }
+     s_filt_last_us = now_us;
+ 
+-    /* 陀螺仪积分: 俯仰是绕 MPU 的 X 轴, 所以 pitch 积分 **gyro.x**
+-     * (不是 gyro.y —— 那是车体左右轴, 对两轮前后走的平衡车是纯噪声)
+-     * 实测: 车头前倾 gx 为正, 与 accel_pitch 增大同号, 所以不取负。
+-     *
+-     * roll 绕 MPU 的 Z 轴 (车体前后轴), yaw 绕 MPU 的 Y 轴 (车体竖直轴)。
+-     * roll/yaw 本车不使用, 积分只为了数值连续, 不参与控制。
+-     * ⚠ 陀螺零偏会被 1/(1-alpha) ≈ 49 倍放大, 所以零偏校准必须做,
+-     *   且 accel 通道是唯一的长期纠偏来源。 */
+-    current_angle.roll  += data->gyro.z * dt;
+-    current_angle.pitch += data->gyro.x * dt;
+-    current_angle.yaw   += data->gyro.y * dt;
++    gravity_rates_t rate = gravity_rates(current_angle.pitch, current_angle.roll,
++                                         data->gyro.x, data->gyro.y, data->gyro.z);
++    current_angle.roll  += rate.roll * dt;
++    current_angle.pitch += rate.pitch * dt;
++    current_angle.yaw   += rate.yaw * dt;
+ 
+     /* 互补滤波融合: 陀螺仪负责短时响应, 加速度计负责长期拉回真实水平
+      * roll 用更大权重 (10%) 以提高响应速度，pitch 保持 2% (控制环需要稳定) */
+--- /dev/null
++++ b/0.47/main_car/hardware/mpu9250/gravity_rates.h
+@@ -0,0 +1,18 @@
++#ifndef GRAVITY_RATES_H
++#define GRAVITY_RATES_H
++#include <math.h>
++/* ax、ay 为单位重力向量的两个分量，正常直立区 az 正。
++ * 角速率由重力方向导数 g × ω 投影到两个倾角，航向取竖直分量。 */
++typedef struct {float pitch,roll,yaw;} gravity_rates_t;
++static inline gravity_rates_t gravity_rates(float pitch,float roll,float gx,float gy,float gz)
++{
++    float ax=sinf(roll*.01745329252f), ay=sinf(pitch*.01745329252f);
++    float az=sqrtf(fmaxf(0.f,1.f-ax*ax-ay*ay));
++    gravity_rates_t v={
++        (az*gx-ax*gz)/sqrtf(fmaxf(.25f,1.f-ay*ay)),
++        (ay*gz-az*gy)/sqrtf(fmaxf(.25f,1.f-ax*ax)),
++        ax*gx+ay*gy+az*gz
++    };
++    return v;
++}
++#endif
+--- a/0.47/test/test_balance_math_pc.c
++++ b/0.47/test/test_balance_math_pc.c
+@@ -195,8 +195,8 @@
+     CHECK(balance_posture_gain_at(100.0f, BAL_GAIN_CROUCH_KP) == BAL_GAIN_CROUCH_KP &&
+           balance_posture_gain_at(120.0f, BAL_GAIN_CROUCH_KP) == BAL_GAIN_CROUCH_KP, "≥100° 蹲姿倍率 0.55");
+     CHECK(balance_posture_gain_at(100.0f, BAL_GAIN_CROUCH_KD) == BAL_GAIN_CROUCH_KD, "≥100° D 倍率 0.50");
+-    CHECK(fabsf(balance_drive_gain(40, BAL_GAIN_CROUCH_KP)*18-17.1f)<1e-4f, "站姿 P");
+-    CHECK(fabsf(balance_drive_gain(40, BAL_GAIN_CROUCH_KD)*.9f-.8f)<1e-4f, "站姿 D");
++    CHECK(fabsf(balance_drive_gain(40, BAL_GAIN_CROUCH_KP)*18-16.2f)<1e-4f, "站姿 P");
++    CHECK(fabsf(balance_drive_gain(40, BAL_GAIN_CROUCH_KD)*.9f-.7f)<1e-4f, "站姿 D");
+     CHECK(balance_drive_gain(90, BAL_GAIN_CROUCH_KD)==balance_posture_gain_at(90,BAL_GAIN_CROUCH_KD), "蹲姿 D 不变");
+     float kp70 = balance_posture_gain_at(70.0f, BAL_GAIN_CROUCH_KP);
+     float kd70 = balance_posture_gain_at(70.0f, BAL_GAIN_CROUCH_KD);
+--- /dev/null
++++ b/0.47/test/test_hold_control_pc.c
+@@ -0,0 +1,34 @@
++#include "hold_control.h"
++#include "gravity_rates.h"
++#include <assert.h>
++#include <stdio.h>
++int main(void)
++{
++    for(int side=-1;side<=1;side+=2){
++        hold_state_t s={0};
++        float anchor=3.f;
++        for(int i=0;i<500;i++) {
++            anchor=hold_anchor(anchor,side*i*.1f,0,true);
++            assert(anchor==3.f);
++        }
++        assert(hold_anchor(anchor,side*5,24,true)==side*5);
++        assert(hold_anchor(anchor,0,0,false)==0);
++        for(int i=0;i<1000;i++) hold_trim(&s,.01f,side*10,8,0,0,40,true);
++        assert(s.bias==0);
++        for(int i=0;i<1000;i++) hold_trim(&s,.01f,side*10,0,0,0,40,true);
++        assert(fabsf(s.bias-1.65f*side)<1e-4f);
++        assert(hold_trim(&s,.01f,side*10,0,0,0,90,true)==0);
++        assert(hold_steer(&s,side*50,.01f,true)*side>0);
++        assert(hold_steer(&s,side*500,.01f,true)*side==12);
++        assert(hold_steer(&s,side*50,.01f,false)==0 && s.heading==0);
++        assert(hold_drive(-95*side,side*48,side*48)==-95*side);
++        assert(hold_drive(95*side,side*260,0)==95*side);
++        assert(fabsf(hold_drive(-95*side,side*260,0)+33.25f*side)<.001f);
++        for(int roll=-25;roll<=25;roll+=5) {
++            float ax=sinf(roll*.01745329252f),ay=sinf(-10*.01745329252f),az=sqrtf(1-ax*ax-ay*ay);
++            gravity_rates_t g=gravity_rates(-10,roll,side*ax*90,side*ay*90,side*az*90);
++            assert(fabsf(g.pitch)<.001f && fabsf(g.roll)<.001f && fabsf(g.yaw-side*90)<.001f);
++        }
++    }
++    puts("hold / yaw / per-wheel drive checks passed");
++}

@@ -28,7 +28,7 @@
 #define BAL_SPD_RAMP_DOWN     120.0f
 /* 速度环/位置环混合的权重刻度 (rpm): w = min(1, |斜坡后目标轮速| / 本值)
  * w=1 全由速度环给倾角, w=0 全由位置环给倾角 */
-#define BAL_POS_BLEND_RPM     5.0f
+#define BAL_POS_BLEND_RPM    10.0f
 
 /* 位置保持环的常量 (死区 / 输出上限) 放在 user/pid/lqr.h
  * 速度环死区 / 倾角上限 / 默认增益 → user/pid/speed_pid.h
@@ -67,13 +67,8 @@
 #define BAL_MOTOR_SIGN         (+1.0f)
 #define GYRO_PITCH_SIGN        (+1.0f)  /* 角速度与 pitch 同号 (前倾为负) */
 
-/* 偏航阻尼: 航向角速度反馈进差速环, 车头被带偏时用轮速差把它拉回来
- * GYRO_YAW_SIGN: 陀螺 Z 轴 → 左转为正的符号 (装配方向反了改 -1)
- * YAW_DAMP_K:    (°/s) → 目标轮速差 (rpm), 0 = 关闭 */
-#define GYRO_YAW_SIGN          (+1.0f)
-#define YAW_DAMP_K             0.0f   /* 0.43 没有偏航阻尼, 先关掉 */
-#define YAW_DAMP_MIN_RATE      10.0f  /* °/s 低于此角速度不改目标差速 (噪声/抖动不参与) */
-#define YAW_DAMP_MAX_RPM       4.0f   /* rpm 阻尼项对目标差速的最大修正 (防单侧悬空打滑时越拱越快) */
+/* 航向取陀螺在竖直方向的投影，左转为正。 */
+#define GYRO_YAW_SIGN (+1.0f)
 
 /* ========== 坡度前馈 ==========
  * 低通后的车身倾角 ≈ 坡上必须常驻的倾角。行走时按比例补进倾角目标:

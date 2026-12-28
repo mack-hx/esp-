@@ -4,6 +4,7 @@
  */
 
 #include "mpu9250.h"
+#include "gravity_rates.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
@@ -901,17 +902,11 @@ static void mpu9250_fuse_euler(const mpu9250_data_t *data, euler_angle_t *out)
     }
     s_filt_last_us = now_us;
 
-    /* 陀螺仪积分: 俯仰是绕 MPU 的 X 轴, 所以 pitch 积分 **gyro.x**
-     * (不是 gyro.y —— 那是车体左右轴, 对两轮前后走的平衡车是纯噪声)
-     * 实测: 车头前倾 gx 为正, 与 accel_pitch 增大同号, 所以不取负。
-     *
-     * roll 绕 MPU 的 Z 轴 (车体前后轴), yaw 绕 MPU 的 Y 轴 (车体竖直轴)。
-     * roll/yaw 本车不使用, 积分只为了数值连续, 不参与控制。
-     * ⚠ 陀螺零偏会被 1/(1-alpha) ≈ 49 倍放大, 所以零偏校准必须做,
-     *   且 accel 通道是唯一的长期纠偏来源。 */
-    current_angle.roll  += data->gyro.z * dt;
-    current_angle.pitch += data->gyro.x * dt;
-    current_angle.yaw   += data->gyro.y * dt;
+    gravity_rates_t rate = gravity_rates(current_angle.pitch, current_angle.roll,
+                                         data->gyro.x, data->gyro.y, data->gyro.z);
+    current_angle.roll  += rate.roll * dt;
+    current_angle.pitch += rate.pitch * dt;
+    current_angle.yaw   += rate.yaw * dt;
 
     /* 互补滤波融合: 陀螺仪负责短时响应, 加速度计负责长期拉回真实水平
      * roll 用更大权重 (10%) 以提高响应速度，pitch 保持 2% (控制环需要稳定) */
