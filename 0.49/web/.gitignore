@@ -1,0 +1,8 @@
+# 本机私密配置与审计（AccessKey、WiFi 密码等只落本机，不入库）
+.local/
+# 生成物（含写入凭证的固件工程与编译产物）
+generated/
+# 依赖与临时文件
+node_modules/
+*.log
+.DS_Store

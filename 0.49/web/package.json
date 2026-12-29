@@ -1,0 +1,14 @@
+{
+  "name": "esp-robotdog-web",
+  "private": true,
+  "type": "module",
+  "version": "0.49.0",
+  "description": "0.49 平衡机器狗网页控制台：OneNET 接入/状态调试 + 智能公元语音模块配置-生成-下载-烧录",
+  "scripts": {
+    "start": "node server.mjs",
+    "test": "node --test test/*.test.mjs"
+  },
+  "engines": {
+    "node": ">=22"
+  }
+}

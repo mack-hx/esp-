@@ -1,0 +1,36 @@
+{
+  "_comment": "复制为 park_config.json 后按实板修改。tx_pin/rx_pin 为 null 时 UART 不初始化（安全默认）；引脚号必须查 K230 开发板原理图/丝印后填写（K230 侧 IO 编号，不是 ESP32 的 GPIO 编号）。",
+  "board": "generic-canmv-k230",
+  "uart_enabled": true,
+  "board_overrides": {
+    "uart": {
+      "tx_pin": null,
+      "rx_pin": null,
+      "baudrate": 115200
+    },
+    "display": {
+      "driver": "ST7701",
+      "width": 800,
+      "height": 480,
+      "to_ide": true
+    }
+  },
+  "vision": {
+    "stable_frames": 3,
+    "absent_ms": 1500,
+    "poll_ms": 30
+  },
+  "heartbeat_ms": 1000,
+  "hello_interval_ms": 2000,
+  "hello_max": 5,
+  "zone_map": {
+    "PARK-A01": "rose-garden",
+    "PARK-B02": "lake-pier",
+    "PARK-D04": "entrance-gate"
+  },
+  "zone_prefix": {
+    "PARK-C": "children-playground"
+  },
+  "max_qr_chars": 256,
+  "display": "auto"
+}

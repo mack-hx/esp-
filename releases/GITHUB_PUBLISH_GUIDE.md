@@ -11,9 +11,9 @@
 
 ## 当前状态
 
-- 最新发布为 [v0.47](https://github.com/mack-hx/esp-/releases/tag/v0.47)，保留原有标签和附件。
-- 项目内保留 `0.47/` 供回滚，`0.48/` 是唯一开发目录。
-- `releases/` 保留 0.46 和 0.47 两个源码包。设备凭据、签名和原始实测数据不得打包。
+- 最新发布为 [v0.48](https://github.com/mack-hx/esp-/releases/tag/v0.48)，保留原有标签和附件。
+- 项目内保留 `0.48/` 供回滚，`0.49/` 是唯一开发目录。
+- `releases/` 最新两个源码包为 0.47 和 0.48。设备凭据、签名和原始实测数据不得打包。
 
 ## 推送到 GitHub
 
@@ -74,6 +74,7 @@ gh release create v0.3 \
 
 | Tag | 说明 | 附件 |
 |-----|------|------|
+| v0.48 | 起停交接、反向纠偏和高速目标跟踪 | esp_balance_robot-0.48.tar.gz |
 | v0.47 | 位置保持、单边坡补偿、抖动处理与通信调试 | esp_balance_robot-0.47.tar.gz |
 | v0.46 | 代码清理版 + 平衡环整定（去陀螺陷波、kd 0.9、蹲姿 P/D 分路） | esp_balance_robot-0.46.tar.gz |
 | v0.45 | 功能完整版（WiFi + MQTT 运行时化、双车工程） | esp_balance_robot-0.45.tar.gz |

@@ -4,7 +4,7 @@
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-MAIN_CAR="$ROOT/0.48/main_car"
+MAIN_CAR="$ROOT/0.49/main_car"
 PY="${R5_PYTHON:-/usr/bin/python3}"
 STAMP="$(date +%Y%m%d_%H%M%S)_$$"
 NO_DEVICE_RC=3
@@ -38,7 +38,7 @@ pick_port() {  # $1 = explicit port (may be empty); 自动只在恰好一个候�
 
 sha256_of() { shasum -a 256 "$1" | awk '{print $1}'; }
 
-new_evidence_dir() { echo "$ROOT/0.48/evidence/r5_${1}_${STAMP}"; }
+new_evidence_dir() { echo "$ROOT/0.49/evidence/r5_${1}_${STAMP}"; }
 
 # $1=project $2=显式 env(可空); 成功时 stdout 输出唯一/指定的 env 名
 resolve_env() {
@@ -60,7 +60,7 @@ usage() {
 用法: scripts/r5_board.sh <命令> [选项]
   ports                         列出 usbmodem 候选与全部 /dev/cu.*
   preflight [--evidence DIR]    工具链/设备/构建产物哈希预检 (追加写入 preflight.log)
-  build [--evidence DIR]        在 0.48/main_car 运行 pio run 并记录日志与产物哈希
+  build [--evidence DIR]        在 0.49/main_car 运行 pio run 并记录日志与产物哈希
   build --clean [--evidence DIR] 先 pio run -t clean 再全量重编 (验证头文件/组件引用)
   snapshot [--evidence DIR] [--project DIR] [--env ENV]
                                 把当前 .pio/build 镜像+elf 拷贝到 <证据>/release_<sha8>/, 写 MANIFEST.sha256/SOURCES.sha256, 不覆盖已有目录
@@ -70,7 +70,7 @@ usage() {
                                 仅当唯一设备在位、firmware.bin 哈希匹配、无更新构建输入时上传;
                                 自动识别单一 [env:]; 直接用 esptool 写 bootloader@0x0/partitions@0x8000/ota_data@0x16000/firmware@0x20000,
                                 应用按 0x40000 对齐分块逐块重试, 前后比对镜像清单 (不再用 pio upload 默认偏移)
-                                (默认工程 0.48/main_car; 语音等其他 PlatformIO 工程用 --project)
+                                (默认工程 0.49/main_car; 语音等其他 PlatformIO 工程用 --project)
   monitor [--port PORT] [--baud 230400] [--seconds N] [--evidence DIR] [--tag NAME] [--grep REGEX]
                                 原始串口抓取, 默认一直抓到 Ctrl-C; 证据 .log + .json, 文件名唯一不覆盖
   wait-device [--timeout SEC]   等待 /dev/cu.usbmodem* 出现; 0=一直等; 超时退出码 3

@@ -1,0 +1,294 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>平衡机器狗 · 0.49 网页控制台</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header class="top">
+  <div class="brand">
+    <div class="logo">ESP</div>
+    <div>
+      <h1>平衡机器狗 · 车载控制台 <span class="ver">0.49</span></h1>
+      <p class="sub">平衡轮腿车 OneNET 接入 · 语音模块配置 → 生成 → 下载 → 烧录</p>
+    </div>
+  </div>
+  <div class="top-right">
+    <span id="modeBadge" class="badge badge-mock">载入中</span>
+    <label class="inline"><input type="checkbox" id="forceMock"> 强制模拟车</label>
+    <button class="btn btn-ghost" id="btnRefreshAll">刷新状态</button>
+  </div>
+</header>
+
+<div id="mockBanner" class="banner banner-mock" hidden>
+  当前为 <b>模拟车（mock）</b> 模式：未配置 OneNET 凭据或已强制模拟。页面上的操作只作用于本地模拟状态，不会到达真实小车。
+</div>
+<div class="banner banner-warn">
+  <b>演示前请先在手机 App 断开蓝牙。</b> 车端 BLE 一旦连接会忽略全部云端下行（平台仍回 <code>code:200</code>，服务调用应答 <code>data.ok:false</code>）。
+  本页所有写操作以「回读状态」为准；<b>云端已受理 ≠ 车已执行</b>。
+</div>
+
+<nav class="tabs" role="tablist">
+  <button class="tab active" data-tab="drive">控制台</button>
+  <button class="tab" data-tab="params">参数与配平</button>
+  <button class="tab" data-tab="voice">语音模块</button>
+  <button class="tab" data-tab="config">OneNET 配置</button>
+</nav>
+
+<main>
+  <!-- ═══════════════ 控制台 ═══════════════ -->
+  <section class="panel active" id="tab-drive">
+    <div class="card">
+      <div class="card-head">
+        <h2>车辆状态（只读回读）</h2>
+        <div class="row">
+          <label class="inline"><input type="checkbox" id="autoRefresh"> 自动刷新 2s</label>
+          <button class="btn" id="btnReadProperty">刷新状态</button>
+        </div>
+      </div>
+      <div id="valueGrid" class="value-grid">
+        <div class="empty">尚未读取。点击「刷新状态」。</div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-head">
+        <h2>运动控制</h2>
+        <span class="hint">按住移动，松手 / 移出 / 失焦 / 切后台 自动发 speed=0</span>
+      </div>
+      <div class="arm-row">
+        <label class="inline strong"><input type="checkbox" id="armHold"> 我已确认小车已起立、周围安全，允许按住移动（网页独占云端控制通道）</label>
+      </div>
+      <div class="hold-grid" id="holdGrid">
+        <div class="hold-group">
+          <div class="hold-title">前进（按住）</div>
+          <div class="hold-btns">
+            <button class="btn hold" data-speed="0.2" disabled>20%</button>
+            <button class="btn hold" data-speed="0.4" disabled>40%</button>
+            <button class="btn hold" data-speed="0.6" disabled>60%</button>
+            <button class="btn hold" data-speed="0.8" disabled>80%</button>
+          </div>
+        </div>
+        <div class="hold-group">
+          <div class="hold-title">后退（按住）</div>
+          <div class="hold-btns">
+            <button class="btn hold" data-speed="-0.2" disabled>20%</button>
+            <button class="btn hold" data-speed="-0.4" disabled>40%</button>
+            <button class="btn hold" data-speed="-0.6" disabled>60%</button>
+            <button class="btn hold" data-speed="-0.8" disabled>80%</button>
+          </div>
+        </div>
+        <div class="hold-group">
+          <div class="hold-title">原地左转 +（按住）</div>
+          <div class="hold-btns">
+            <button class="btn hold" data-speed="1.2" disabled>120%</button>
+            <button class="btn hold" data-speed="1.4" disabled>140%</button>
+            <button class="btn hold" data-speed="1.6" disabled>160%</button>
+            <button class="btn hold" data-speed="1.8" disabled>180%</button>
+          </div>
+        </div>
+        <div class="hold-group">
+          <div class="hold-title">原地右转 −（按住）</div>
+          <div class="hold-btns">
+            <button class="btn hold" data-speed="-1.2" disabled>120%</button>
+            <button class="btn hold" data-speed="-1.4" disabled>140%</button>
+            <button class="btn hold" data-speed="-1.6" disabled>160%</button>
+            <button class="btn hold" data-speed="-1.8" disabled>180%</button>
+          </div>
+        </div>
+      </div>
+      <p class="hint">speed 只接受离散档位：0 / ±0.2 / ±0.4 / ±0.6 / ±0.8（直行）/ ±1.2 / ±1.4 / ±1.6 / ±1.8（原地转向）。其他数值服务端直接拒绝。</p>
+      <div class="stop-row">
+        <button class="btn btn-warn big" id="btnStopSpeed">停止（speed=0）</button>
+        <button class="btn btn-danger big" id="btnEmergencyStop">急停（stop 服务）</button>
+        <button class="btn big" id="btnStand">起立（stand）</button>
+        <button class="btn big" id="btnCalibrate">标定（calibrate）</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-head"><h2>操作日志</h2><button class="btn btn-ghost" id="btnClearLog">清空</button></div>
+      <div id="logList" class="log-list"><div class="empty">暂无操作。</div></div>
+    </div>
+  </section>
+
+  <!-- ═══════════════ 参数与配平 ═══════════════ -->
+  <section class="panel" id="tab-params">
+    <div class="card">
+      <div class="card-head">
+        <h2>控制参数（param_get / param_set / param_save）</h2>
+        <div class="row">
+          <button class="btn" id="btnParamGet">读取参数</button>
+        </div>
+      </div>
+      <p class="hint">车端返回的 <code>data.values</code> 是「字符串里套 JSON」，本页已逐层解析后展示。写入时服务端会把下面的 JSON 对象转成字符串放进 <code>values</code> 字段。</p>
+      <textarea id="paramText" rows="12" spellcheck="false" placeholder='点击「读取参数」后在这里编辑，例如 { "bal_kp": 40 }'></textarea>
+      <div class="row">
+        <button class="btn btn-warn" id="btnParamSet">写入参数（param_set，不落盘）</button>
+        <button class="btn btn-warn" id="btnParamSave">保存参数（param_save，落盘）</button>
+      </div>
+    </div>
+    <div class="card">
+      <div class="card-head">
+        <h2>舵机配平表（trim_*）</h2>
+        <button class="btn" id="btnTrimGet">读取配平</button>
+      </div>
+      <pre id="trimView" class="pre">尚未读取。</pre>
+      <div class="row">
+        <button class="btn btn-warn" id="btnTrimRecord">记录一个配平点（trim_record）</button>
+        <button class="btn btn-warn" id="btnTrimSave">保存配平表（trim_save）</button>
+        <button class="btn btn-danger" id="btnTrimClear">清除配平点（trim_clear）</button>
+      </div>
+      <p class="hint">配平记录/清除会改变车端姿态参考，请确认小车处于安全支撑状态。</p>
+    </div>
+  </section>
+
+  <!-- ═══════════════ 语音模块 ═══════════════ -->
+  <section class="panel" id="tab-voice">
+    <div class="card" id="smartpiCard">
+      <div class="card-head"><h2>智能公元 SmartPi 方案（推荐）：平台生成语音固件 → 下载 → 登记 → 烧录指引</h2></div>
+      <p class="hint">语音识别/回复由 <a href="https://smartpi.cn/#/" target="_blank" rel="noopener noreferrer">智能公元 smartpi.cn</a> 现成平台生成固件（云端发布后下载）。本网页负责：点选平衡机器狗语音配置 → 生成 SmartPi 填写清单与主控 UART 接收头文件/ZIP → 下载 → 登记官方固件 SHA-256 → 给出烧录指引。<b>本页不代登录平台、不生成官方语音模型、不自动烧录语音模块</b>；真机串口烧录由 r5/用户按固件包说明确认。</p>
+      <div class="row wrap">
+        <label class="inline">目标模组 <select id="spModel"><option selected>CI-03T</option><option>SU-03T</option><option>CI-96Z</option><option>JX-A7T</option><option>其他（以平台与实物为准）</option></select></label>
+      </div>
+      <div class="row wrap">
+        <button class="btn" id="btnSpPlan">生成填写清单预览</button>
+        <button class="btn btn-primary" id="btnSpExport">导出 SmartPi 配置包（ZIP）</button>
+        <button class="btn" id="btnSpRefresh">刷新配置包 / 固件登记</button>
+      </div>
+      <div id="spPlanView" class="manifest"><div class="empty">填写下方「①点选配置」中的产品名称、唤醒词、命令词表后，点「生成填写清单预览」或「导出配置包」。</div></div>
+      <h3>已导出的 SmartPi 配置包（不含官方固件）</h3>
+      <div id="spArtifacts" class="artifact-list"><div class="empty">暂无。</div></div>
+      <h3>登记官方下载的固件包（只记录本机文件 SHA-256，不上传）</h3>
+      <div class="row wrap">
+        <input id="spFwPath" placeholder="粘贴本机固件文件路径，如 /Users/…/Downloads/smartpi_fw.zip" style="min-width:340px;flex:1" autocomplete="off">
+        <button class="btn" id="btnSpFwRegister">登记并校验 SHA-256</button>
+      </div>
+      <div id="spFwList" class="artifact-list"><div class="empty">尚无登记。</div></div>
+      <p class="hint">登记后状态仅表示「本机已有官方下载物」，不代表已烧录；烧录串口与工具以固件包内说明为准。</p>
+    </div>
+
+    <div class="card" id="legacyVoiceCard">
+      <div class="card-head"><h2>旧自研语音终端生成器（已废弃，仅保留占位/历史对比）</h2></div>
+      <p class="warn">按用户最新要求：语音模块代码改用智能公元（SmartPi）现成平台。以下自研编译/生成/烧录控件不再作为交付方案，仅供参考；其生成物状态为 config-only，未在本机编译验证。</p>
+    </div>
+
+    <div class="voice-layout">
+      <div class="card">
+        <div class="card-head"><h2>① 点选配置</h2></div>
+        <div class="form-grid">
+          <label>生成目标 <select id="vTarget"></select></label>
+          <div class="target-desc" id="targetDesc"></div>
+          <label>产品名称（旧字段 parkName） <input id="vParkName" maxlength="24" placeholder="平衡机器狗"></label>
+          <label>唤醒词 <input id="vWakeWord" maxlength="12" placeholder="你好小星"></label>
+        </div>
+        <h3>WiFi（语音终端联网用，可留空）</h3>
+        <div class="form-grid">
+          <label>SSID <input id="vWifiSsid" maxlength="32" autocomplete="off"></label>
+          <label>密码 <input id="vWifiPass" type="password" maxlength="64" autocomplete="new-password"></label>
+        </div>
+        <h3>OneNET（用于语音终端直接调用小车服务 / 期望值）</h3>
+        <div class="form-grid">
+          <label>产品 ID <input id="vProductId" maxlength="64" autocomplete="off"></label>
+          <label>设备名 <input id="vDeviceName" maxlength="64" autocomplete="off"></label>
+          <label>产品级 AccessKey <input id="vAccessKey" type="password" autocomplete="new-password" placeholder="可选；留空则终端只播报不控车"></label>
+        </div>
+        <p class="hint">生成的 AccessKey / WiFi 密码只写入本机 <code>0.49/web/generated/</code>（已 gitignore），不会回显到页面或日志。</p>
+        <h3>硬件引脚假设（具体语音模块型号待实测）</h3>
+        <div class="pin-grid">
+          <label>语音识别 UART RX <input id="vUartRx" type="number" min="0" max="48"></label>
+          <label>语音识别 UART TX <input id="vUartTx" type="number" min="0" max="48"></label>
+          <label>波特率 <select id="vUartBaud"><option>9600</option><option>115200</option><option>230400</option><option>460800</option><option>921600</option></select></label>
+          <label>DFPlayer TX <input id="vMp3Tx" type="number" min="0" max="48"></label>
+          <label>播报音量 0-30 <input id="vMp3Vol" type="number" min="0" max="30"></label>
+          <label>开机曲目号 <input id="vBootTrack" type="number" min="1" max="2999"></label>
+        </div>
+
+        <h3>播报文案（prompts）<button class="btn btn-small" id="btnAddPrompt">+ 添加文案</button></h3>
+        <div id="promptRows" class="rows"></div>
+
+        <h3>语音指令表（commands）<button class="btn btn-small" id="btnAddCommand">+ 添加指令</button></h3>
+        <div id="commandRows" class="rows"></div>
+
+        <div class="row wrap">
+          <button class="btn" id="btnVoiceDefaults">载入默认配置</button>
+          <button class="btn" id="btnVoiceValidate">校验配置</button>
+          <button class="btn btn-primary" id="btnVoiceGenerate">生成语音模块代码</button>
+        </div>
+        <div id="validateResult" class="validate"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-head"><h2>② 生成物 · ③ 下载 · ④ 烧录</h2></div>
+        <div id="manifestView" class="manifest"><div class="empty">尚未生成。左侧点选配置后点击「生成语音模块代码」。</div></div>
+
+        <div class="flash-box" id="flashBox" hidden>
+          <h3>烧录到语音模块</h3>
+          <div class="form-grid">
+            <label>串口（仅列 /dev/cu.usb* 等 USB 串口）
+              <select id="flashPort"><option value="">— 未发现串口 —</option></select>
+            </label>
+          </div>
+          <div class="row">
+            <button class="btn" id="btnRefreshPorts">刷新串口</button>
+            <label class="inline"><input type="checkbox" id="flashConfirm"> 我确认：烧录会<b>覆盖</b>所选串口中的语音模块固件，接线与型号无误</label>
+          </div>
+          <div class="row">
+            <button class="btn btn-danger" id="btnFlashStart" disabled>开始烧录</button>
+            <span id="flashStatus" class="hint"></span>
+          </div>
+          <pre id="flashLog" class="pre log" hidden></pre>
+          <p class="hint">无串口时不会烧录。烧录调用 PlatformIO（<code>pio run -t upload --upload-port &lt;串口&gt;</code>），同一时间只允许一个烧录任务。</p>
+        </div>
+
+        <h3>历史生成物（本机 generated/）</h3>
+        <div id="artifactList" class="artifact-list"><div class="empty">暂无。</div></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ═══════════════ OneNET 配置 ═══════════════ -->
+  <section class="panel" id="tab-config">
+    <div class="card">
+      <div class="card-head"><h2>OneNET 凭据（只存本机私密文件）</h2></div>
+      <p class="hint">保存在 <code>0.49/web/.local/onenet.json</code>（权限 0600，已 gitignore）。保存后<b>永不回显</b>任何密钥字符；留空的输入框代表「保持原值」。也可用环境变量 <code>ONENET_PRODUCT_ID / ONENET_DEVICE_NAME / ONENET_PRODUCT_KEY</code> 覆盖。</p>
+      <div class="form-grid">
+        <label>产品 ID <input id="cProductId" autocomplete="off"></label>
+        <label>设备名 <input id="cDeviceName" autocomplete="off"></label>
+        <label>产品级 AccessKey <input id="cProductKey" type="password" autocomplete="new-password" placeholder="留空 = 不修改"></label>
+        <label>设备级 AccessKey（备选） <input id="cDeviceKey" type="password" autocomplete="new-password" placeholder="留空 = 不修改"></label>
+        <label>API Base <input id="cApiBase" autocomplete="off" placeholder="https://iot-api.heclouds.com"></label>
+      </div>
+      <div class="row wrap">
+        <button class="btn btn-primary" id="btnConfigSave">保存配置</button>
+        <button class="btn btn-danger" id="btnConfigClear">清除全部凭据</button>
+        <button class="btn" id="btnConfigStatus">查看配置状态</button>
+      </div>
+      <pre id="configView" class="pre">—</pre>
+      <p class="hint">本项目设备级签名会返回 10403，正式使用请填<b>产品级 AccessKey</b>（<code>res=products/{产品ID}</code>）。</p>
+    </div>
+    <div class="card">
+      <div class="card-head"><h2>模拟车（验证用）</h2></div>
+      <label class="inline"><input type="checkbox" id="mockBleToggle"> 模拟「手机 App 蓝牙直控占用」</label>
+      <p class="hint">仅影响 mock 后端：勾选后服务调用回 <code>data.ok:false</code>、期望值写入被忽略（外层仍 code 0），用于验证页面能识别「蓝牙直控中 / 拒绝执行」并以回读为准。</p>
+      <div class="row"><button class="btn" id="btnMockReset">重置模拟车状态</button></div>
+    </div>
+  </section>
+</main>
+
+<div id="modal" class="modal-backdrop" hidden>
+  <div class="modal" role="dialog" aria-modal="true">
+    <h3 id="modalTitle">确认</h3>
+    <p id="modalMsg"></p>
+    <div class="row right">
+      <button class="btn" id="modalCancel">取消</button>
+      <button class="btn btn-danger" id="modalOk">确认</button>
+    </div>
+  </div>
+</div>
+
+<script src="/app.js"></script>
+</body>
+</html>
